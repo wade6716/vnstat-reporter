@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-02
+
+### Improved
+- Added bilingual (Chinese + English) comments and detailed descriptions for all environment variables and sections in `.env.example`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added
@@ -20,5 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/wade6716/vnstat-reporter/releases/tag/v1.0.0

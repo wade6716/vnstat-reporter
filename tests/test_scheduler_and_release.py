@@ -64,7 +64,7 @@ class ReleaseMetaTests(unittest.TestCase):
         self.assertEqual(version, __version__)
         release_meta.validate_semver(version)
         notes = release_meta.extract_release_notes(version)
-        self.assertIn("Added", notes)
+        self.assertIn("### ", notes)
         self.assertEqual(release_meta.main(["check", "--tag", f"v{version}"]), 0)
 
     def test_missing_changelog_entry_fails(self) -> None:
