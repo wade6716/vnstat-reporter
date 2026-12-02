@@ -3,13 +3,9 @@
 .env
 .env.*
 !.env.example
-.venv
-venv
-__pycache__
-*.py[cod]
-tests
-scripts
 dist
 build
+bin
 *.log
+*.out
 .DS_Store

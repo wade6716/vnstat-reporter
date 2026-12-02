@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-02
+
+### Changed
+- **Full Golang Refactor**: Rewrote the entire codebase from Python to zero-dependency Go (standard library + embedded IANA `time/tzdata`) while preserving 100% feature, `.env`, CLI, formatting, billing cycle, and Docker Compose compatibility.
+- **Multi-Stage Docker Image**: Switched `Dockerfile` to native `$BUILDPLATFORM` Go cross-compilation into a lightweight `debian:bookworm-slim` runtime image with `vnstat`, significantly reducing image size, memory footprint, and multi-arch build time.
+- **GitHub Actions CI/CD**: Migrated CI and Release workflows from Python/`uv` to Go (`go vet`, `go test -race`, `cmd/release-meta`, cross-compiled `linux/amd64` & `linux/arm64` static binaries + `checksums.txt`, and multi-arch GHCR/Docker Hub images).
+
 ## [1.0.1] - 2026-12-02
 
 ### Improved
@@ -25,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/wade6716/vnstat-reporter/releases/tag/v1.0.0

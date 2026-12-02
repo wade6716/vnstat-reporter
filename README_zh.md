@@ -5,7 +5,7 @@
 [![CI](https://github.com/wade6716/vnstat-reporter/actions/workflows/ci.yml/badge.svg)](https://github.com/wade6716/vnstat-reporter/actions/workflows/ci.yml)
 [![Release](https://github.com/wade6716/vnstat-reporter/actions/workflows/release.yml/badge.svg)](https://github.com/wade6716/vnstat-reporter/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg)](go.mod)
 
 基于 `vnStat` 的轻量级、**支持自定义时区**的服务器网络流量日报与计费周期监控工具。支持 **邮件（SMTP HTML / 纯文本）** 和 **Telegram Bot** 双通道推送，内置套餐配额追踪、用量预测、异常突增告警、多网卡汇总以及开箱即用的 **Docker Compose** 部署。
 
@@ -72,20 +72,26 @@ docker compose -f docker-compose.standalone.yml up -d
 
 ---
 
-## 快速开始：直接部署（`uv` / `pip`）
+## 快速开始：直接部署（二进制 / Go 源码）
 
-### 环境准备
+### 方式一：下载预编译静态二进制（推荐）
 
-- Python **3.11+**
-- [vnStat](https://humdi.net/vnstat/)（需启动 `vnstatd` 服务）
-- [uv](https://docs.astral.sh/uv/)（推荐）或 `pip`
+从 [GitHub Releases](https://github.com/wade6716/vnstat-reporter/releases) 下载对应架构（`linux_amd64` 或 `linux_arm64`）压缩包：
 
-### 安装与运行
+```bash
+tar -xzf vnstat-reporter_*_linux_amd64.tar.gz
+sudo install -m 0755 vnstat-reporter /usr/local/bin/vnstat-reporter
+cp .env.example .env && chmod 600 .env
+```
+
+### 方式二：从源码编译
+
+环境准备：**Go 1.23+** 以及 [vnStat](https://humdi.net/vnstat/)（需启动 `vnstatd` 服务）。
 
 ```bash
 git clone https://github.com/wade6716/vnstat-reporter.git
 cd vnstat-reporter
-uv sync
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vnstat-reporter ./cmd/vnstat-reporter
 cp .env.example .env && chmod 600 .env
 ```
 
@@ -93,25 +99,23 @@ cp .env.example .env && chmod 600 .env
 
 ```bash
 # 预览纯文本报告
-uv run vnstat-reporter --dry-run
+./vnstat-reporter --dry-run
 
 # 预览 Telegram 消息格式
-uv run vnstat-reporter --dry-run --format telegram
+./vnstat-reporter --dry-run --format telegram
 
 # 预览英文报告并模拟指定日期（例如测试重置日）
-uv run vnstat-reporter --dry-run --lang en --date 2026-12-01
+./vnstat-reporter --dry-run --lang en --date 2026-12-01
 
 # 预览上一完整计费周期结单
-uv run vnstat-reporter --dry-run --prev-cycle
+./vnstat-reporter --dry-run --prev-cycle
 
 # 立即执行并推送一次日报
-uv run vnstat-reporter
+./vnstat-reporter
 
 # 使用内置时区调度器常驻运行
-uv run vnstat-reporter --daemon
+./vnstat-reporter --daemon
 ```
-
-*（同时保留 `uv run main.py` 兼容入口。）*
 
 ---
 
@@ -192,7 +196,7 @@ usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
 
 ```cron
 # 配合 REPORT_MODE=yesterday 使用（每天 00:10 执行）
-10 0 * * * cd /opt/vnstat-reporter && /root/.local/bin/uv run vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
+10 0 * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
 ```
 
 ### Systemd 常驻服务（内置调度器模式）
@@ -207,7 +211,7 @@ After=network-online.target vnstat.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/vnstat-reporter
-ExecStart=/root/.local/bin/uv run vnstat-reporter --daemon
+ExecStart=/usr/local/bin/vnstat-reporter --daemon
 Restart=on-failure
 RestartSec=10
 
@@ -221,33 +225,34 @@ WantedBy=multi-user.target
 
 本项目在仓库内统一维护版本号与发行更新说明，CI/CD 自动读取并校验：
 
-- **唯一版本号来源**：[vnstat_reporter/__init__.py](vnstat_reporter/__init__.py) 中的 `__version__`（[pyproject.toml](pyproject.toml) 通过 Hatchling 动态读取，GitHub Actions 通过 [scripts/release_meta.py](scripts/release_meta.py) 自动获取）。
-- **发行更新说明来源**：[CHANGELOG.md](CHANGELOG.md)（Keep a Changelog 规范，发版工作流自动提取对应版本章节）。
+- **唯一版本号来源**：[internal/version/version.go](internal/version/version.go) 中的 `Version`（CLI 与 [cmd/release-meta/main.go](cmd/release-meta/main.go) 直接共享）。
+- **发行更新说明来源**：[CHANGELOG.md](CHANGELOG.md)（Keep a Changelog 规范，发版工作流通过 `cmd/release-meta` 自动提取对应版本章节）。
 
 ### 发版流程
 
-1. 修改 `vnstat_reporter/__init__.py` 中的 `__version__`（例如改为 `"1.1.0"`）。
-2. 在 `CHANGELOG.md` 中新增对应的 `## [1.1.0] - YYYY-MM-DD` 更新说明。
+1. 修改 `internal/version/version.go` 中的 `Version`（例如改为 `"2.1.0"`）。
+2. 在 `CHANGELOG.md` 中新增对应的 `## [2.1.0] - YYYY-MM-DD` 更新说明。
 3. 本地校验：
    ```bash
-   uv run python scripts/release_meta.py check
-   uv run python -m unittest discover -s tests -v
+   go run ./cmd/release-meta check
+   go vet ./...
+   go test -race -v ./...
    ```
-4. 提交并推送至 `main` 分支（或手动推送 `v1.1.0` 标签）。
+4. 提交并推送至 `main` 分支（或手动推送 `v2.1.0` 标签）。
 5. **GitHub Actions**（[release.yml](.github/workflows/release.yml)）将自动完成：
-   - 自动读取 `__version__` 并从 `CHANGELOG.md` 提取该版本的发行说明；
-   - 运行全量单元测试；
-   - 构建并推送多架构（`linux/amd64`、`linux/arm64`）Docker 镜像到 `ghcr.io/wade6716/vnstat-reporter`（自动打标 `v1.1.0`、`1.1`、`1`、`latest`；若配置了 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` Secret 也会同步推送 Docker Hub）；
-   - 构建 Python `.whl` / `.tar.gz` 安装包，自动创建 `v1.1.0` 标签并发布 GitHub Release。
+   - 自动读取 `Version` 并从 `CHANGELOG.md` 提取该版本的发行说明；
+   - 运行 `go vet` 及带竞态检测的全量单元测试；
+   - 构建并推送多架构（`linux/amd64`、`linux/arm64`）Docker 镜像到 `ghcr.io/wade6716/vnstat-reporter`（自动打标 `v2.1.0`、`2.1`、`2`、`latest`；若配置了 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` Secret 也会同步推送 Docker Hub）；
+   - 交叉编译静态 Linux `amd64` / `arm64` 二进制压缩包与 `checksums.txt`，自动创建 `v2.1.0` 标签并发布 GitHub Release。
 
 ---
 
 ## 开发与测试
 
 ```bash
-uv sync
-uv run python -m unittest discover -s tests -v
-uv run python scripts/release_meta.py check
+go vet ./...
+go test -race -v ./...
+go run ./cmd/release-meta check
 ```
 
 ## 安全与开源协议

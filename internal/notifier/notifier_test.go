@@ -1,0 +1,209 @@
+package notifier
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/wade6716/vnstat-reporter/internal/analytics"
+	"github.com/wade6716/vnstat-reporter/internal/billing"
+	"github.com/wade6716/vnstat-reporter/internal/config"
+	"github.com/wade6716/vnstat-reporter/internal/vnstat"
+)
+
+const gib int64 = 1024 * 1024 * 1024
+
+func sampleReport(t *testing.T, statusUsageGiB int64) (config.Config, analytics.TrafficReport) {
+	t.Helper()
+	topic := 42
+	cfg := config.Config{
+		ServerName:           "test-node",
+		Interfaces:           []string{"eth0"},
+		VnstatBin:            "vnstat",
+		ResetDay:             1,
+		ResetTimezoneName:    "UTC",
+		ResetTZ:              time.UTC,
+		VnstatTZ:             time.UTC,
+		ReportMode:           "today",
+		SendPrevCycleOnReset: true,
+		MonthlyLimit:         100.0,
+		BillingMode:          "both",
+		TrafficUnit:          "GiB",
+		AlertThresholds:      []float64{80.0, 95.0, 100.0},
+		DailySurgeMultiplier: 3.0,
+		DailySurgeMin:        5.0,
+		TrendDays:            7,
+		ReportLang:           "en",
+		NotifyChannels:       []string{"email", "telegram"},
+		Email: config.EmailConfig{
+			Server:    "smtp.example.com",
+			Port:      465,
+			User:      "bot@example.com",
+			Password:  "super-secret-pass",
+			Receivers: []string{"a@example.com", "b@example.com"},
+			FromName:  "vnStat Reporter",
+			UseHTML:   true,
+			Timeout:   30,
+		},
+		Telegram: config.TelegramConfig{
+			BotToken:            "123456:SECRET_TOKEN_XYZ",
+			ChatIDs:             []string{"1001", "1002"},
+			TopicID:             &topic,
+			APIBase:             "https://api.telegram.org",
+			DisableNotification: true,
+			Timeout:             20,
+		},
+		RetryCount: 3,
+		RetryDelay: 0,
+	}
+
+	cycle, err := billing.GetBillingCycle(billing.NewDate(2026, time.December, 5), 1)
+	if err != nil {
+		t.Fatalf("GetBillingCycle: %v", err)
+	}
+	perDay := (statusUsageGiB * gib) / 5
+	dailyRecords := make(map[billing.Date]vnstat.TrafficBytes)
+	for d := 1; d <= 5; d++ {
+		dailyRecords[billing.NewDate(2026, time.December, d)] = vnstat.TrafficBytes{Rx: perDay}
+	}
+	iface := vnstat.InterfaceTraffic{
+		Interface:         "eth0",
+		CycleTotal:        vnstat.TrafficBytes{Rx: statusUsageGiB * gib},
+		DailyRecords:      dailyRecords,
+		ExactSingleDays:   map[billing.Date]vnstat.TrafficBytes{},
+		TimezonePrecision: "exact",
+	}
+	report, err := analytics.BuildReport(cfg, cycle, []vnstat.InterfaceTraffic{iface}, time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC), "today", nil)
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	return cfg, report
+}
+
+func TestTelegramSplitLongMessage(t *testing.T) {
+	var lines []string
+	for i := 0; i < 120; i++ {
+		lines = append(lines, fmt.Sprintf("line %04d 流量%s", i, strings.Repeat("x", 50)))
+	}
+	longText := strings.Join(lines, "\n")
+	chunks := SplitTelegramMessage(longText, 1000)
+	if len(chunks) <= 1 {
+		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	}
+	for idx, ch := range chunks {
+		if utf8.RuneCountInString(ch) > 1000 {
+			t.Errorf("chunk %d exceeds 1000 runes: %d", idx, utf8.RuneCountInString(ch))
+		}
+		if !utf8.ValidString(ch) {
+			t.Errorf("chunk %d is not valid UTF-8", idx)
+		}
+	}
+	if strings.Join(chunks, "") != longText {
+		t.Errorf("rejoined chunks do not match original text")
+	}
+}
+
+func TestTelegramSendPayloadAndSilentOverrideOnAlert(t *testing.T) {
+	var mu sync.Mutex
+	var captured []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer srv.Close()
+
+	// Normal report -> silent respected
+	cfg, reportOK := sampleReport(t, 10)
+	cfg.Telegram.APIBase = srv.URL
+	if err := SendTelegramReport(cfg.Telegram, reportOK, "en", 1, 0); err != nil {
+		t.Fatalf("SendTelegramReport ok failed: %v", err)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("captured payloads = %d, want 2", len(captured))
+	}
+	if captured[0]["chat_id"] != "1001" {
+		t.Errorf("chat_id = %v, want 1001", captured[0]["chat_id"])
+	}
+	if captured[0]["message_thread_id"] != float64(42) {
+		t.Errorf("message_thread_id = %v, want 42", captured[0]["message_thread_id"])
+	}
+	if captured[0]["disable_notification"] != true {
+		t.Errorf("disable_notification = %v, want true", captured[0]["disable_notification"])
+	}
+
+	// Alert report (90% > 80%) -> silent overridden to false
+	captured = nil
+	cfg, reportWarn := sampleReport(t, 90)
+	cfg.Telegram.APIBase = srv.URL
+	if err := SendTelegramReport(cfg.Telegram, reportWarn, "en", 1, 0); err != nil {
+		t.Fatalf("SendTelegramReport warn failed: %v", err)
+	}
+	if len(captured) != 2 || captured[0]["disable_notification"] != false {
+		t.Errorf("expected alert to override silent mode, got %+v", captured)
+	}
+}
+
+func TestTelegramRedactsTokenInError(t *testing.T) {
+	cfg, report := sampleReport(t, 10)
+	// Use an unreachable local port so the HTTP client error includes the full request URL with bot token
+	cfg.Telegram.APIBase = "http://127.0.0.1:1"
+	cfg.Telegram.Timeout = 2
+
+	err := SendTelegramReport(cfg.Telegram, report, "en", 1, 0)
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	var notifErr *NotificationError
+	if !errors.As(err, &notifErr) {
+		t.Fatalf("expected *NotificationError, got %T", err)
+	}
+	if strings.Contains(err.Error(), "SECRET_TOKEN_XYZ") {
+		t.Errorf("error leaked bot token: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Errorf("expected redacted marker *** in error: %s", err.Error())
+	}
+}
+
+func TestEmailRetryAndMIMEBuild(t *testing.T) {
+	cfg, report := sampleReport(t, 10)
+	orig := deliverSMTPFunc
+	t.Cleanup(func() { deliverSMTPFunc = orig })
+
+	calls := 0
+	var capturedMIME string
+	deliverSMTPFunc = func(_ config.EmailConfig, rawMsg []byte) error {
+		calls++
+		capturedMIME = string(rawMsg)
+		if calls == 1 {
+			return errors.New("transient error with super-secret-pass")
+		}
+		return nil
+	}
+
+	if err := SendEmailReport(cfg.Email, report, "en", 2, 0); err != nil {
+		t.Fatalf("SendEmailReport failed: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("SMTP delivery calls = %d, want 2", calls)
+	}
+	if !strings.Contains(capturedMIME, "multipart/alternative") || !strings.Contains(capturedMIME, "text/html") {
+		t.Errorf("expected multipart/alternative HTML MIME message")
+	}
+}

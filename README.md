@@ -5,7 +5,7 @@ English | [简体中文](README_zh.md)
 [![CI](https://github.com/wade6716/vnstat-reporter/actions/workflows/ci.yml/badge.svg)](https://github.com/wade6716/vnstat-reporter/actions/workflows/ci.yml)
 [![Release](https://github.com/wade6716/vnstat-reporter/actions/workflows/release.yml/badge.svg)](https://github.com/wade6716/vnstat-reporter/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg)](go.mod)
 
 A lightweight, **timezone-aware** server network traffic daily report and billing cycle monitor built on `vnStat`. Supports **Email (SMTP HTML/Plain)** and **Telegram Bot** notifications, monthly quota tracking, usage forecasting, anomaly alerts, multi-interface aggregation, and ready-to-run **Docker Compose** deployment.
 
@@ -72,20 +72,26 @@ docker compose -f docker-compose.standalone.yml up -d
 
 ---
 
-## Quick Start without Docker (`uv` / `pip`)
+## Quick Start without Docker (Binary / Go)
 
-### Prerequisites
+### Option 1: Prebuilt Static Binary (Recommended)
 
-- Python **3.11+**
-- [vnStat](https://humdi.net/vnstat/) (`vnstatd` running)
-- [uv](https://docs.astral.sh/uv/) (recommended) or `pip`
+Download the latest Linux `amd64` or `arm64` archive from [GitHub Releases](https://github.com/wade6716/vnstat-reporter/releases):
 
-### Install & Run
+```bash
+tar -xzf vnstat-reporter_*_linux_amd64.tar.gz
+sudo install -m 0755 vnstat-reporter /usr/local/bin/vnstat-reporter
+cp .env.example .env && chmod 600 .env
+```
+
+### Option 2: Build from Source
+
+Prerequisites: **Go 1.23+** and [vnStat](https://humdi.net/vnstat/) (`vnstatd` running).
 
 ```bash
 git clone https://github.com/wade6716/vnstat-reporter.git
 cd vnstat-reporter
-uv sync
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vnstat-reporter ./cmd/vnstat-reporter
 cp .env.example .env && chmod 600 .env
 ```
 
@@ -93,25 +99,23 @@ Preview & run:
 
 ```bash
 # Plain-text preview
-uv run vnstat-reporter --dry-run
+./vnstat-reporter --dry-run
 
 # Preview Telegram HTML format
-uv run vnstat-reporter --dry-run --format telegram
+./vnstat-reporter --dry-run --format telegram
 
 # Preview in English for a specific date
-uv run vnstat-reporter --dry-run --lang en --date 2026-12-01
+./vnstat-reporter --dry-run --lang en --date 2026-12-01
 
 # Preview previous complete billing cycle
-uv run vnstat-reporter --dry-run --prev-cycle
+./vnstat-reporter --dry-run --prev-cycle
 
 # Send a real report once
-uv run vnstat-reporter
+./vnstat-reporter
 
 # Or run the built-in timezone-aware daemon scheduler
-uv run vnstat-reporter --daemon
+./vnstat-reporter --daemon
 ```
-
-*(Direct script invocation `uv run main.py` is also supported for backward compatibility.)*
 
 ---
 
@@ -192,7 +196,7 @@ usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
 
 ```cron
 # Example with REPORT_MODE=yesterday (runs daily at 00:10)
-10 0 * * * cd /opt/vnstat-reporter && /root/.local/bin/uv run vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
+10 0 * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
 ```
 
 ### Systemd Service (Daemon Mode)
@@ -207,7 +211,7 @@ After=network-online.target vnstat.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/vnstat-reporter
-ExecStart=/root/.local/bin/uv run vnstat-reporter --daemon
+ExecStart=/usr/local/bin/vnstat-reporter --daemon
 Restart=on-failure
 RestartSec=10
 
@@ -221,33 +225,34 @@ WantedBy=multi-user.target
 
 This repository maintains version and release notes as single sources of truth:
 
-- **Version**: `__version__` in [vnstat_reporter/__init__.py](vnstat_reporter/__init__.py) (dynamically read by [pyproject.toml](pyproject.toml) and GitHub Actions).
-- **Release Notes**: [CHANGELOG.md](CHANGELOG.md) (Keep a Changelog format, automatically parsed by [scripts/release_meta.py](scripts/release_meta.py)).
+- **Version**: `Version` in [internal/version/version.go](internal/version/version.go) (shared directly by the CLI and [cmd/release-meta/main.go](cmd/release-meta/main.go)).
+- **Release Notes**: [CHANGELOG.md](CHANGELOG.md) (Keep a Changelog format, automatically parsed by `cmd/release-meta`).
 
 ### How to Cut a New Release
 
-1. Update `__version__` in `vnstat_reporter/__init__.py` (e.g. `"1.1.0"`).
-2. Add the corresponding `## [1.1.0] - YYYY-MM-DD` section to `CHANGELOG.md`.
+1. Update `Version` in `internal/version/version.go` (e.g. `"2.1.0"`).
+2. Add the corresponding `## [2.1.0] - YYYY-MM-DD` section to `CHANGELOG.md`.
 3. Validate locally:
    ```bash
-   uv run python scripts/release_meta.py check
-   uv run python -m unittest discover -s tests -v
+   go run ./cmd/release-meta check
+   go vet ./...
+   go test -race -v ./...
    ```
-4. Commit and push to `main` (or push tag `v1.1.0`).
+4. Commit and push to `main` (or push tag `v2.1.0`).
 5. **GitHub Actions** ([release.yml](.github/workflows/release.yml)) automatically:
    - Reads the version and extracts the matching release notes from `CHANGELOG.md`.
-   - Runs the full unit test suite.
-   - Builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) Docker images to `ghcr.io/wade6716/vnstat-reporter` (tags `v1.1.0`, `1.1`, `1`, `latest`; optional Docker Hub if `DOCKERHUB_USERNAME` & `DOCKERHUB_TOKEN` secrets are configured).
-   - Builds Python `.whl` / `.tar.gz` artifacts, creates Git tag `v1.1.0`, and publishes the GitHub Release with notes from `CHANGELOG.md`.
+   - Runs `go vet` and the full unit test suite with `-race`.
+   - Builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) Docker images to `ghcr.io/wade6716/vnstat-reporter` (tags `v2.1.0`, `2.1`, `2`, `latest`; optional Docker Hub if `DOCKERHUB_USERNAME` & `DOCKERHUB_TOKEN` secrets are configured).
+   - Cross-compiles static Linux `amd64` / `arm64` binary archives + `checksums.txt`, creates Git tag `v2.1.0`, and publishes the GitHub Release with notes from `CHANGELOG.md`.
 
 ---
 
 ## Development & Testing
 
 ```bash
-uv sync
-uv run python -m unittest discover -s tests -v
-uv run python scripts/release_meta.py check
+go vet ./...
+go test -race -v ./...
+go run ./cmd/release-meta check
 ```
 
 ## Security & License

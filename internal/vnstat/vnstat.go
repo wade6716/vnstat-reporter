@@ -1,0 +1,478 @@
+// Package vnstat handles vnStat CLI execution, JSON parsing, and timezone-aware traffic aggregation.
+package vnstat
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wade6716/vnstat-reporter/internal/billing"
+)
+
+// VnstatError is returned when vnStat cannot be executed or its output cannot be parsed.
+type VnstatError struct {
+	Message string
+	Cause   error
+}
+
+func (e *VnstatError) Error() string {
+	return e.Message
+}
+
+func (e *VnstatError) Unwrap() error {
+	return e.Cause
+}
+
+// TrafficBytes stores raw RX and TX traffic counters in bytes.
+type TrafficBytes struct {
+	Rx int64
+	Tx int64
+}
+
+// Add returns the sum of two TrafficBytes counters.
+func (tb TrafficBytes) Add(other TrafficBytes) TrafficBytes {
+	return TrafficBytes{Rx: tb.Rx + other.Rx, Tx: tb.Tx + other.Tx}
+}
+
+// Total returns Rx + Tx in bytes.
+func (tb TrafficBytes) Total() int64 {
+	return tb.Rx + tb.Tx
+}
+
+// InterfaceTraffic holds aggregated traffic data for a single network interface.
+type InterfaceTraffic struct {
+	Interface         string
+	CycleTotal        TrafficBytes
+	DailyRecords      map[billing.Date]TrafficBytes
+	ExactSingleDays   map[billing.Date]TrafficBytes
+	TimezonePrecision string // "exact", "hourly_exact", or "daily_approx"
+}
+
+// flexString unmarshals either a JSON string ("2") or JSON number (2) into a string.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = flexString(s)
+		return nil
+	}
+	*f = flexString(string(trimmed))
+	return nil
+}
+
+// Payload models the JSON output of `vnstat --json` (both v1 and v2).
+type Payload struct {
+	JSONVersion flexString         `json:"jsonversion"`
+	Interfaces  []InterfacePayload `json:"interfaces"`
+}
+
+// InterfacePayload represents one entry in the vnStat `interfaces` array.
+type InterfacePayload struct {
+	ID      string          `json:"id"`
+	Name    string          `json:"name"`
+	Traffic *TrafficPayload `json:"traffic"`
+}
+
+// TrafficPayload represents the `traffic` object of an interface.
+type TrafficPayload struct {
+	Day  []DayEntry  `json:"day"`
+	Days []DayEntry  `json:"days"`
+	Hour []HourEntry `json:"hour"`
+}
+
+// DatePayload represents a vnStat JSON date object.
+type DatePayload struct {
+	Year  *int `json:"year"`
+	Month *int `json:"month"`
+	Day   *int `json:"day"`
+}
+
+// TimePayload represents a vnStat JSON time object.
+type TimePayload struct {
+	Hour   *int `json:"hour"`
+	Minute *int `json:"minute"`
+}
+
+// DayEntry represents a daily record in vnStat JSON.
+type DayEntry struct {
+	Date *DatePayload `json:"date"`
+	Rx   int64        `json:"rx"`
+	Tx   int64        `json:"tx"`
+}
+
+// HourEntry represents an hourly record in vnStat JSON.
+type HourEntry struct {
+	Date *DatePayload `json:"date"`
+	Time *TimePayload `json:"time"`
+	Rx   int64        `json:"rx"`
+	Tx   int64        `json:"tx"`
+}
+
+type hourlyRecord struct {
+	atUTC time.Time
+	tb    TrafficBytes
+}
+
+func runVnstatJSON(vnstatBin string, iface string, timeout time.Duration) (Payload, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, vnstatBin, "-i", iface, "--json")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return Payload{}, &VnstatError{
+				Message: fmt.Sprintf("vnStat command timed out after %ds for interface %q.", int(timeout.Seconds()), iface),
+				Cause:   ctx.Err(),
+			}
+		}
+		var execErr *exec.Error
+		if errors.As(err, &execErr) && errors.Is(execErr.Err, exec.ErrNotFound) {
+			return Payload{}, &VnstatError{
+				Message: fmt.Sprintf("vnStat binary not found: %q. Please install vnstat first.", vnstatBin),
+				Cause:   err,
+			}
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			errMsg := strings.TrimSpace(stderr.String())
+			if errMsg == "" {
+				errMsg = strings.TrimSpace(stdout.String())
+			}
+			return Payload{}, &VnstatError{
+				Message: fmt.Sprintf("vnStat failed for interface %q (exit code %d): %s", iface, exitErr.ExitCode(), errMsg),
+				Cause:   err,
+			}
+		}
+		return Payload{}, &VnstatError{
+			Message: fmt.Sprintf("vnStat execution error for interface %q: %v", iface, err),
+			Cause:   err,
+		}
+	}
+
+	var payload Payload
+	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+		return Payload{}, &VnstatError{
+			Message: fmt.Sprintf("Failed to parse vnStat JSON output for interface %q: %v", iface, err),
+			Cause:   err,
+		}
+	}
+	return payload, nil
+}
+
+func extractInterfaceSection(data Payload, iface string) (*TrafficPayload, int64, error) {
+	jsonVersion := string(data.JSONVersion)
+	if jsonVersion == "" {
+		jsonVersion = "2"
+	}
+	var multiplier int64 = 1
+	if jsonVersion == "1" {
+		multiplier = 1024
+	}
+
+	if len(data.Interfaces) == 0 {
+		return nil, 0, &VnstatError{
+			Message: fmt.Sprintf("vnStat returned no interface data for %q.", iface),
+		}
+	}
+
+	selected := data.Interfaces[0]
+	for _, item := range data.Interfaces {
+		name := item.Name
+		if name == "" {
+			name = item.ID
+		}
+		if name == iface {
+			selected = item
+			break
+		}
+	}
+
+	if selected.Traffic == nil {
+		return nil, 0, &VnstatError{
+			Message: fmt.Sprintf("vnStat JSON missing 'traffic' section for interface %q.", iface),
+		}
+	}
+	return selected.Traffic, multiplier, nil
+}
+
+func parseDailyRecords(traffic *TrafficPayload, multiplier int64) map[billing.Date]TrafficBytes {
+	rawDays := traffic.Day
+	if rawDays == nil {
+		rawDays = traffic.Days
+	}
+
+	records := make(map[billing.Date]TrafficBytes)
+	for _, item := range rawDays {
+		if item.Date == nil || item.Date.Year == nil || item.Date.Month == nil || item.Date.Day == nil {
+			continue
+		}
+		y, m, d := *item.Date.Year, *item.Date.Month, *item.Date.Day
+		if m < 1 || m > 12 || d < 1 || d > billing.DaysInMonth(y, time.Month(m)) {
+			continue
+		}
+		recDate := billing.NewDate(y, time.Month(m), d)
+		tb := TrafficBytes{Rx: item.Rx * multiplier, Tx: item.Tx * multiplier}
+		records[recDate] = records[recDate].Add(tb)
+	}
+	return records
+}
+
+func parseHourlyRecords(traffic *TrafficPayload, multiplier int64, vnstatTZ *time.Location) []hourlyRecord {
+	if len(traffic.Hour) == 0 {
+		return nil
+	}
+
+	entries := make([]hourlyRecord, 0, len(traffic.Hour))
+	for _, item := range traffic.Hour {
+		if item.Date == nil || item.Time == nil {
+			continue
+		}
+		if item.Date.Year == nil || item.Date.Month == nil || item.Date.Day == nil || item.Time.Hour == nil {
+			continue
+		}
+		y, m, d := *item.Date.Year, *item.Date.Month, *item.Date.Day
+		hour := *item.Time.Hour
+		minute := 0
+		if item.Time.Minute != nil {
+			minute = *item.Time.Minute
+		}
+		if m < 1 || m > 12 || d < 1 || d > billing.DaysInMonth(y, time.Month(m)) || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+			continue
+		}
+		localDT := time.Date(y, time.Month(m), d, hour, minute, 0, 0, vnstatTZ)
+		tb := TrafficBytes{Rx: item.Rx * multiplier, Tx: item.Tx * multiplier}
+		entries = append(entries, hourlyRecord{atUTC: localDT.UTC(), tb: tb})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].atUTC.Before(entries[j].atUTC)
+	})
+	return entries
+}
+
+func offsetsMatch(startDate, endDate billing.Date, locA, locB *time.Location) bool {
+	midDate := startDate.AddDays(endDate.SubDays(startDate) / 2)
+	probeDates := []billing.Date{startDate, endDate, midDate}
+	for _, d := range probeDates {
+		_, offA := time.Date(d.Year, d.Month, d.Day, 12, 0, 0, 0, locA).Zone()
+		_, offB := time.Date(d.Year, d.Month, d.Day, 12, 0, 0, 0, locB).Zone()
+		if offA != offB {
+			return false
+		}
+	}
+	return true
+}
+
+func aggregateFromHours(hourlyEntries []hourlyRecord, startUTC, endUTC time.Time, resetTZ *time.Location) map[billing.Date]TrafficBytes {
+	buckets := make(map[billing.Date]TrafficBytes)
+	for _, entry := range hourlyEntries {
+		if !entry.atUTC.Before(startUTC) && !entry.atUTC.After(endUTC) {
+			localDate := billing.DateFromTime(entry.atUTC.In(resetTZ))
+			buckets[localDate] = buckets[localDate].Add(entry.tb)
+		}
+	}
+	return buckets
+}
+
+func dayCoveredByHours(targetDay billing.Date, hourlyEntries []hourlyRecord, resetTZ *time.Location, nowUTC time.Time) bool {
+	if len(hourlyEntries) == 0 {
+		return false
+	}
+	earliestUTC := hourlyEntries[0].atUTC
+	latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
+
+	dayStartUTC := time.Date(targetDay.Year, targetDay.Month, targetDay.Day, 0, 0, 0, 0, resetTZ).UTC()
+	dayEndUTC := time.Date(targetDay.Year, targetDay.Month, targetDay.Day, 23, 59, 59, 0, resetTZ).UTC()
+
+	effectiveEndUTC := dayEndUTC
+	if nowUTC.Before(effectiveEndUTC) {
+		effectiveEndUTC = nowUTC
+	}
+	if effectiveEndUTC.Before(dayStartUTC) {
+		return false
+	}
+
+	return !earliestUTC.After(dayStartUTC) && !latestUTC.Add(time.Hour).Before(effectiveEndUTC)
+}
+
+// AggregateInterfaceTraffic aggregates traffic from parsed vnStat JSON with timezone awareness.
+func AggregateInterfaceTraffic(
+	data Payload,
+	iface string,
+	startDate billing.Date,
+	endDate billing.Date,
+	resetTZ *time.Location,
+	vnstatTZ *time.Location,
+	nowUTC time.Time,
+) (InterfaceTraffic, error) {
+	traffic, multiplier, err := extractInterfaceSection(data, iface)
+	if err != nil {
+		return InterfaceTraffic{}, err
+	}
+
+	dayRecords := parseDailyRecords(traffic, multiplier)
+	hourlyEntries := parseHourlyRecords(traffic, multiplier, vnstatTZ)
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+
+	// Fast path: server timezone matches reset timezone
+	if offsetsMatch(startDate, endDate, resetTZ, vnstatTZ) {
+		filtered := make(map[billing.Date]TrafficBytes)
+		var total TrafficBytes
+		for d, tb := range dayRecords {
+			if !d.Before(startDate) && !d.After(endDate) {
+				filtered[d] = tb
+				total = total.Add(tb)
+			}
+		}
+		return InterfaceTraffic{
+			Interface:         iface,
+			CycleTotal:        total,
+			DailyRecords:      filtered,
+			ExactSingleDays:   map[billing.Date]TrafficBytes{},
+			TimezonePrecision: "exact",
+		}, nil
+	}
+
+	// Cross-timezone path: prefer hourly data if it covers the entire requested range
+	rangeStartUTC := time.Date(startDate.Year, startDate.Month, startDate.Day, 0, 0, 0, 0, resetTZ).UTC()
+	rangeEndUTC := time.Date(endDate.Year, endDate.Month, endDate.Day, 23, 59, 59, 0, resetTZ).UTC()
+
+	effectiveRangeEndUTC := rangeEndUTC
+	if nowUTC.Before(effectiveRangeEndUTC) {
+		effectiveRangeEndUTC = nowUTC
+	}
+
+	if len(hourlyEntries) > 0 {
+		earliestUTC := hourlyEntries[0].atUTC
+		latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
+		earliestDayInResetTZ := billing.DateFromTime(earliestUTC.In(resetTZ))
+
+		hasOlderDays := false
+		for d := range dayRecords {
+			if d.Before(earliestDayInResetTZ) {
+				hasOlderDays = true
+				break
+			}
+		}
+
+		rangeStartCovered := !earliestUTC.After(rangeStartUTC) || (!hasOlderDays && !earliestDayInResetTZ.Before(startDate))
+		rangeEndCovered := !latestUTC.Add(time.Hour).Before(effectiveRangeEndUTC)
+
+		if rangeStartCovered && rangeEndCovered && !effectiveRangeEndUTC.Before(rangeStartUTC) {
+			hourlyDaily := aggregateFromHours(hourlyEntries, rangeStartUTC, rangeEndUTC, resetTZ)
+			var total TrafficBytes
+			for _, tb := range hourlyDaily {
+				total = total.Add(tb)
+			}
+			exactCopy := make(map[billing.Date]TrafficBytes, len(hourlyDaily))
+			for d, tb := range hourlyDaily {
+				exactCopy[d] = tb
+			}
+			return InterfaceTraffic{
+				Interface:         iface,
+				CycleTotal:        total,
+				DailyRecords:      hourlyDaily,
+				ExactSingleDays:   exactCopy,
+				TimezonePrecision: "hourly_exact",
+			}, nil
+		}
+	}
+
+	// Fallback: use daily records for the cycle sum (no double counting),
+	// and compute timezone-exact single-day records for recent days covered by hourly data.
+	filtered := make(map[billing.Date]TrafficBytes)
+	var total TrafficBytes
+	for d, tb := range dayRecords {
+		if !d.Before(startDate) && !d.After(endDate) {
+			filtered[d] = tb
+			total = total.Add(tb)
+		}
+	}
+
+	exactSingleDays := make(map[billing.Date]TrafficBytes)
+	for _, candidate := range []billing.Date{endDate, endDate.AddDays(-1)} {
+		if candidate.Before(startDate) {
+			continue
+		}
+		if dayCoveredByHours(candidate, hourlyEntries, resetTZ, nowUTC) {
+			cStart := time.Date(candidate.Year, candidate.Month, candidate.Day, 0, 0, 0, 0, resetTZ).UTC()
+			cEnd := time.Date(candidate.Year, candidate.Month, candidate.Day, 23, 59, 59, 0, resetTZ).UTC()
+			dayBuckets := aggregateFromHours(hourlyEntries, cStart, cEnd, resetTZ)
+			exactSingleDays[candidate] = dayBuckets[candidate]
+		}
+	}
+
+	return InterfaceTraffic{
+		Interface:         iface,
+		CycleTotal:        total,
+		DailyRecords:      filtered,
+		ExactSingleDays:   exactSingleDays,
+		TimezonePrecision: "daily_approx",
+	}, nil
+}
+
+// FetchRawInterfaces runs vnStat once per interface and returns parsed payloads.
+func FetchRawInterfaces(vnstatBin string, interfaces []string) (map[string]Payload, error) {
+	result := make(map[string]Payload, len(interfaces))
+	for _, iface := range interfaces {
+		payload, err := runVnstatJSON(vnstatBin, iface, 15*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		result[iface] = payload
+	}
+	return result, nil
+}
+
+// AggregateRawInterfaces aggregates traffic for multiple interfaces from pre-fetched vnStat payloads.
+func AggregateRawInterfaces(
+	rawByIface map[string]Payload,
+	interfaces []string,
+	startDate billing.Date,
+	endDate billing.Date,
+	resetTZ *time.Location,
+	vnstatTZ *time.Location,
+	nowUTC time.Time,
+) ([]InterfaceTraffic, error) {
+	results := make([]InterfaceTraffic, 0, len(interfaces))
+	for _, iface := range interfaces {
+		res, err := AggregateInterfaceTraffic(
+			rawByIface[iface],
+			iface,
+			startDate,
+			endDate,
+			resetTZ,
+			vnstatTZ,
+			nowUTC,
+		)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}

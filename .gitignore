@@ -3,21 +3,18 @@
 .env.*
 !.env.example
 
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.venv/
-venv/
+# Go build & test artifacts
+/vnstat-reporter
+bin/
 dist/
 build/
+*.exe
+*.test
+*.out
+coverage.txt
 
-# Logs & test caches
+# Logs
 *.log
-.pytest_cache/
-.coverage
-htmlcov/
 
 # OS / Editor
 .DS_Store

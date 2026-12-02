@@ -10,7 +10,7 @@ A clear and concise description of what the bug is.
 
 ## Environment
 - OS & architecture (e.g. Ubuntu 24.04 x86_64 / Debian 12 arm64):
-- Deployment method (Docker Compose / Standalone Docker / uv / pip):
+- Deployment method (Docker Compose / Standalone Docker / Binary / Source):
 - vnStat version (`vnstat --version`):
 - vnStat Reporter version (`vnstat-reporter --version`):
 
