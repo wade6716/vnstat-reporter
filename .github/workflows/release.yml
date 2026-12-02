@@ -3,9 +3,6 @@ name: Release
 on:
   push:
     branches: [main]
-    paths:
-      - "vnstat_reporter/__init__.py"
-      - "CHANGELOG.md"
     tags:
       - "v*"
   workflow_dispatch:
@@ -139,13 +136,26 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Determine target container images
+        id: target_images
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          {
+            echo "images<<EOF"
+            echo "${REGISTRY}/${IMAGE_NAME}"
+            if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+              echo "${DOCKERHUB_USERNAME}/vnstat-reporter"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Compute Docker metadata (tags & OCI labels)
         id: docker_meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ secrets.DOCKERHUB_USERNAME != '' && format('{0}/vnstat-reporter', secrets.DOCKERHUB_USERNAME) || '' }}
+          images: ${{ steps.target_images.outputs.images }}
           tags: |
             type=raw,value=v${{ needs.prepare.outputs.version }}
             type=semver,pattern={{version}},value=v${{ needs.prepare.outputs.version }}
