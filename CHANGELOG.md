@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to **vnStat Reporter** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-02
+
+### Added
+- **Timezone-Aware Billing Cycle**: Configurable `RESET_DAY` (`1–31`) and `RESET_TIMEZONE` (any IANA timezone) with automatic month-end clamping (no crashes or gaps on 29/30/31 in February or 30-day months).
+- **Cross-Timezone Hourly Precision**: Uses `vnStat` hourly buckets when covered for exact cross-timezone reset & daily boundaries, with safe non-overlapping fallback to daily records.
+- **Telegram Bot Channel**: Added Telegram Bot notification support (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, supergroup `TELEGRAM_TOPIC_ID`, custom `TELEGRAM_API_BASE`, HTTP/HTTPS proxy, auto-splitting, and alert sound override).
+- **Rich Email Reports**: Upgraded SMTP delivery with responsive HTML email + plain-text fallback, SSL/STARTTLS, multi-recipient support, socket timeout, and automatic retries.
+- **Quota, Billing Modes & Alerts**: Added `MONTHLY_LIMIT`, `BILLING_MODE` (`both`, `max`, `tx`, `rx`), `TRAFFIC_UNIT` (`GiB`/`GB`), remaining daily budget, end-of-cycle usage projection, threshold alerts (`80,95,100%`), daily surge anomaly detection, and recent N-day trend tables.
+- **Reset-Day Closing Summary**: Added `REPORT_MODE` (`today`/`yesterday`) and automatic previous-cycle closing summary on reset day (`SEND_PREV_CYCLE_ON_RESET`).
+- **Multi-Interface & CLI Tooling**: Added multi-interface aggregation, `SERVER_NAME` tagging, bilingual report output (`zh`/`en`), `--dry-run`, `--format`, `--date`, `--prev-cycle`, `--channel`, and `--daemon`.
+- **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
+- **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
+
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/wade6716/vnstat-reporter/releases/tag/v1.0.0

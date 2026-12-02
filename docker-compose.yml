@@ -1,0 +1,26 @@
+# Recommended mode: reads the host's existing vnStat database (read-only, zero extra privileges).
+# Quick start:
+#   cp .env.example .env && chmod 600 .env
+#   docker compose up -d
+# Preview without sending:
+#   docker compose run --rm vnstat-reporter --dry-run
+
+services:
+  vnstat-reporter:
+    image: ghcr.io/wade6716/vnstat-reporter:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: vnstat-reporter
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Mount host vnStat SQLite database (remove `:ro` if your host vnStat uses SQLite WAL mode)
+      - /var/lib/vnstat:/var/lib/vnstat:ro
+      # Keep container OS localtime aligned with host vnstatd timestamps
+      - /etc/localtime:/etc/localtime:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,27 @@
+# Standalone mode: runs vnstatd inside the container (no host vnstat installation required).
+# Usage:
+#   cp .env.example .env && chmod 600 .env
+#   docker compose -f docker-compose.standalone.yml up -d
+
+services:
+  vnstat-reporter:
+    image: ghcr.io/wade6716/vnstat-reporter:latest
+    # build: .
+    container_name: vnstat-reporter
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      START_VNSTATD: "true"
+    volumes:
+      - vnstat_data:/var/lib/vnstat
+      - /etc/localtime:/etc/localtime:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  vnstat_data:
