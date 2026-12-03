@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-02
+
+### Improved
+- **Ultra-Light Alpine Docker Image**: Switched the Docker runtime base image from `debian:bookworm-slim` to `alpine:3.21` and extracted only `vnstat` + `vnstatd` (omitting `vnstati` and its ~22 MB `libgd`/X11/AVIF dependencies), cutting compressed image size by ~78% (from ~35.3 MB down to **~7.9 MB**) while keeping full host-mount and standalone `vnstatd` compatibility.
+- **CI Polish**: Disabled unnecessary Go module cache lookup in GitHub Actions for zero-dependency builds (removes missing `go.sum` cache warning).
+
 ## [2.0.0] - 2026-12-02
 
 ### Changed
@@ -32,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/wade6716/vnstat-reporter/releases/tag/v1.0.0
