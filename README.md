@@ -20,10 +20,10 @@ A lightweight, **timezone-aware** server network traffic daily report and billin
   - Supports all common VPS billing models: `both` (`RX + TX`), `max` (`max(RX, TX)`), `tx` (outbound only), `rx` (inbound only).
   - Supports both binary (`GiB`) and decimal (`GB`) units.
   - Calculates used percentage, remaining quota, daily remaining budget, and projected end-of-cycle total.
-- **Smart Alerts**:
-  - Configurable quota threshold warnings & critical alerts (e.g., `80%`, `95%`, `100%`).
-  - Single-day traffic surge detection (e.g., daily traffic >= 3x cycle average).
-  - Alerts override Telegram silent mode automatically so critical notifications are never missed.
+- **Smart Alerts & Real-Time Anomaly Detection**:
+  - Configurable quota threshold warnings & critical alerts (e.g., `80%`, `95%`, `100%`) and single-day surge detection.
+  - **High-Frequency Real-Time Anomaly Alerting**: Continuously checks recent sliding-window traffic in `--daemon` mode (default every `5m` over a `15m` window; supports 5-minute multiples and hourly windows with automatic hourly fallback for vnStat v1) against a **rolling historical median baseline**, with optional absolute hard cap, cooldown deduplication, escalation override, and automatic recovery notifications.
+  - Alerts override Telegram silent mode automatically, and `ANOMALY_NOTIFY_CHANNELS` lets you route anomaly alerts independently (e.g., `email` only).
 - **Multi-Channel Notifications**:
   - **Email (SMTP)**: Auto SSL (`465`) / STARTTLS (`587`), responsive HTML email with progress bars & 7-day breakdown table (with plain-text fallback), multi-recipient support, timeout & retry.
   - **Telegram Bot**: Clean mobile-friendly HTML messages, multi-chat support, supergroup forum topic (`message_thread_id`), custom API base URL & HTTP/HTTPS proxy support, automatic message splitting, and token redaction in logs.
@@ -156,6 +156,20 @@ All configuration is loaded from `.env` (or environment variables). Never commit
 | `DAILY_SURGE_MULTIPLIER` | `3.0` | Trigger surge alert when report day >= N times cycle daily average (`0` to disable) |
 | `DAILY_SURGE_MIN` | `5.0` | Minimum daily usage (in `TRAFFIC_UNIT`) required to trigger surge alert |
 | `TREND_DAYS` | `7` | Number of recent days to show in the breakdown table (`0` to hide) |
+| `ANOMALY_ENABLED` | `false` | Enable high-frequency anomaly monitoring in `--daemon` / Docker mode (`--check-anomaly` always runs) |
+| `ANOMALY_CHECK_INTERVAL` | `5m` | Check interval in `--daemon` mode (`5m`/`10m`/`1h` or integer minutes, min `1m`) |
+| `ANOMALY_WINDOW` | `15m` | Evaluation window: multiple of 5m (`5m`/`15m`/`30m`) or 1h (`1h`/`2h`); auto-falls back to `1h` if 5m data is unavailable |
+| `ANOMALY_BASELINE_HOURS` | `24` | Lookback hours for rolling historical median baseline |
+| `ANOMALY_MULTIPLIER` | `5.0` | Trigger alert when window traffic >= N times historical median (`0` to disable) |
+| `ANOMALY_MIN_TRAFFIC` | `1.0` | Minimum window traffic (in `TRAFFIC_UNIT`) required to trigger a baseline anomaly alert |
+| `ANOMALY_ABS_LIMIT` | `0` | Optional absolute per-window traffic cap in `TRAFFIC_UNIT` (`0` = disabled; triggers critical alert immediately) |
+| `ANOMALY_MIN_SAMPLES` | `6` | Minimum historical window samples required before baseline multiplier check (cold-start guard) |
+| `ANOMALY_CONSECUTIVE_HITS` | `1` | Consecutive anomalous checks required before alerting (`1` = immediate) |
+| `ANOMALY_COOLDOWN` | `60m` | Cooldown duration suppressing duplicate alerts |
+| `ANOMALY_ESCALATION_FACTOR` | `2.0` | Override cooldown if traffic reaches Nx last alert (or escalates to critical; `0` to disable) |
+| `ANOMALY_NOTIFY_RECOVERY` | `true` | Send recovery notification when traffic drops below 80% of alert threshold |
+| `ANOMALY_NOTIFY_CHANNELS` | `NOTIFY_CHANNELS` | Optional channel override for anomaly alerts (e.g. `email`) |
+| `ANOMALY_STATE_FILE` | System temp dir | Optional state file path for cooldown/recovery persistence (`memory` for in-memory only) |
 | `REPORT_LANG` | `zh` | Report language: `zh` or `en` |
 | `NOTIFY_CHANNELS` | Auto-detect | Comma-separated channels: `email,telegram` (auto-enables configured channels if omitted) |
 | `SMTP_SERVER` | — | SMTP host (e.g. `smtp.example.com`) |
@@ -185,7 +199,21 @@ All configuration is loaded from `.env` (or environment variables). Never commit
 usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
                        [--format {text,html,telegram}] [--date DATE]
                        [--prev-cycle] [--channel CHANNEL] [--lang {zh,en}]
-                       [--daemon] [-v]
+                       [--check-anomaly] [--daemon] [-v]
+```
+
+Anomaly check commands:
+
+```bash
+# Run a diagnostic anomaly check locally (no notifications sent, state unchanged)
+./vnstat-reporter --check-anomaly --dry-run
+
+# Preview HTML email / Telegram anomaly alert format
+./vnstat-reporter --check-anomaly --dry-run --format html
+./vnstat-reporter --check-anomaly --dry-run --format telegram
+
+# Run a real anomaly check and notify via email only
+./vnstat-reporter --check-anomaly --channel email
 ```
 
 ---
@@ -195,8 +223,11 @@ usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
 ### Cron
 
 ```cron
-# Example with REPORT_MODE=yesterday (runs daily at 00:10)
+# Daily report with REPORT_MODE=yesterday (runs daily at 00:10)
 10 0 * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
+
+# High-frequency anomaly detection (every 5 minutes; shares cooldown/recovery state automatically)
+*/5 * * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter --check-anomaly >> /var/log/vnstat-reporter.log 2>&1
 ```
 
 ### Systemd Service (Daemon Mode)

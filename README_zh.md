@@ -20,10 +20,10 @@
   - 适配主流 VPS 计费口径：`both`（双向累计 `RX + TX`）、`max`（单向取大 `max(RX, TX)`）、`tx`（仅出站）、`rx`（仅入站）。
   - 支持二进制单位 `GiB`（1024³）和十进制单位 `GB`（1000³）。
   - 自动计算配额已用百分比、剩余流量、剩余日均可用预算及**按当前速率预计周期总消耗**。
-- **智能告警**：
-  - 支持自定义多级配额阈值告警（如 `80%`、`95%`、`100%`）。
-  - 支持单日流量突增异常检测（如单日流量超过周期日均的 3 倍）。
-  - 触发告警时自动取消 Telegram 静音，确保重要告警不被漏看。
+- **智能告警与高频实时异常检测**：
+  - 支持自定义多级配额阈值告警（如 `80%`、`95%`、`100%`）与单日流量突增异常检测。
+  - **高频实时异常流量告警**：在 `--daemon` 模式下支持按分钟级频率（默认每 `5m`）监控最近滑动窗口流量（默认 `15m`，支持 5 分钟倍数与小时级窗口，vnStat v1 自动回退小时级），基于**滚动历史中位数**自动识别流量突增，同时支持可选绝对流量硬上限、冷却期去重、严重升级突破冷却以及流量恢复正常通知。
+  - 触发告警时自动取消 Telegram 静音，确保重要告警不被漏看；支持通过 `ANOMALY_NOTIFY_CHANNELS` 单独指定告警推送渠道（如仅发邮件）。
 - **多渠道推送**：
   - **邮件（SMTP）**：自动适配 SSL（`465`）与 STARTTLS（`587`），提供带进度条和近 7 日明细表的响应式 HTML 邮件（同时附带纯文本兜底），支持多收件人、超时控制与失败重试。
   - **Telegram Bot**：专为移动端优化的 HTML 排版消息，支持多聊天对象、超级群组话题（`message_thread_id`）、自定义反代 API 地址与 HTTP/HTTPS 代理、超长消息自动分段，并在异常日志中自动脱敏 Token。
@@ -156,6 +156,20 @@ cp .env.example .env && chmod 600 .env
 | `DAILY_SURGE_MULTIPLIER` | `3.0` | 单日流量达到周期日均的 N 倍时触发异常突增告警（`0` 为关闭） |
 | `DAILY_SURGE_MIN` | `5.0` | 触发单日突增告警的最低流量门槛（单位同 `TRAFFIC_UNIT`） |
 | `TREND_DAYS` | `7` | 报告中展示最近 N 天的每日明细（`0` 为隐藏） |
+| `ANOMALY_ENABLED` | `false` | 是否在 `--daemon` / Docker 模式下启用高频异常流量监控（`--check-anomaly` 始终有效） |
+| `ANOMALY_CHECK_INTERVAL` | `5m` | `--daemon` 模式下高频检测间隔（支持 `5m`/`10m`/`1h` 或纯数字分钟，最小 `1m`） |
+| `ANOMALY_WINDOW` | `15m` | 异常判定统计窗口（5 分钟倍数如 `5m`/`15m`/`30m`，或小时级 `1h`/`2h`；无 5 分钟数据时自动回退 `1h`） |
+| `ANOMALY_BASELINE_HOURS` | `24` | 计算滚动历史中位数基线的回看小时数 |
+| `ANOMALY_MULTIPLIER` | `5.0` | 窗口流量达到历史中位数的 N 倍时触发告警（`0` 为关闭倍率判定） |
+| `ANOMALY_MIN_TRAFFIC` | `1.0` | 触发基线异常告警的最低窗口流量门槛（单位同 `TRAFFIC_UNIT`） |
+| `ANOMALY_ABS_LIMIT` | `0` | 可选，单窗口绝对流量硬上限（单位同 `TRAFFIC_UNIT`，`0` 关闭；超限立即触发严重告警） |
+| `ANOMALY_MIN_SAMPLES` | `6` | 启用基线倍率判定所需的最小历史窗口样本数（冷启动保护） |
+| `ANOMALY_CONSECUTIVE_HITS` | `1` | 连续命中多少次检测后发送告警（默认 `1` 次立即告警） |
+| `ANOMALY_COOLDOWN` | `60m` | 告警冷却时间（冷却期内抑制重复发送） |
+| `ANOMALY_ESCALATION_FACTOR` | `2.0` | 冷却期内突破抑制的升级倍率（达到上次告警流量的 N 倍或升至 Critical 时立即补发，`0` 关闭） |
+| `ANOMALY_NOTIFY_RECOVERY` | `true` | 异常结束后流量回落至阈值 80% 以下时是否发送恢复通知 |
+| `ANOMALY_NOTIFY_CHANNELS` | 跟随 `NOTIFY_CHANNELS` | 可选，单独指定异常告警推送渠道（如 `email`） |
+| `ANOMALY_STATE_FILE` | 系统临时目录 | 可选，冷却与恢复状态持久化文件路径（设为 `memory` 仅存内存） |
 | `REPORT_LANG` | `zh` | 报告语言：`zh`（中文）或 `en`（英文） |
 | `NOTIFY_CHANNELS` | 自动识别 | 启用的推送渠道：`email,telegram`（留空则自动启用配置完整的渠道） |
 | `SMTP_SERVER` | — | SMTP 服务器地址（如 `smtp.example.com`） |
@@ -185,7 +199,21 @@ cp .env.example .env && chmod 600 .env
 usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
                        [--format {text,html,telegram}] [--date DATE]
                        [--prev-cycle] [--channel CHANNEL] [--lang {zh,en}]
-                       [--daemon] [-v]
+                       [--check-anomaly] [--daemon] [-v]
+```
+
+常用异常检测调试命令：
+
+```bash
+# 本地检测当前时段是否存在异常流量（不实际推送，不写入冷却状态）
+./vnstat-reporter --check-anomaly --dry-run
+
+# 预览异常告警邮件 HTML / Telegram 格式
+./vnstat-reporter --check-anomaly --dry-run --format html
+./vnstat-reporter --check-anomaly --dry-run --format telegram
+
+# 执行一次真实异常检测，并仅通过邮件发送告警
+./vnstat-reporter --check-anomaly --channel email
 ```
 
 ---
@@ -195,8 +223,11 @@ usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]
 ### Cron
 
 ```cron
-# 配合 REPORT_MODE=yesterday 使用（每天 00:10 执行）
+# 每日流量日报（配合 REPORT_MODE=yesterday，每天 00:10 执行）
 10 0 * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter >> /var/log/vnstat-reporter.log 2>&1
+
+# 高频实时异常流量检测（每 5 分钟执行一次，自动通过状态文件实现冷却与恢复通知）
+*/5 * * * * cd /opt/vnstat-reporter && /usr/local/bin/vnstat-reporter --check-anomaly >> /var/log/vnstat-reporter.log 2>&1
 ```
 
 ### Systemd 常驻服务（内置调度器模式）

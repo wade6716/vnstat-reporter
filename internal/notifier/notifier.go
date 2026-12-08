@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wade6716/vnstat-reporter/internal/analytics"
+	"github.com/wade6716/vnstat-reporter/internal/anomaly"
 	"github.com/wade6716/vnstat-reporter/internal/config"
 	"github.com/wade6716/vnstat-reporter/internal/formatter"
 )
@@ -507,6 +508,110 @@ func DispatchNotifications(cfg config.Config, report analytics.TrafficReport, ch
 			err = SendEmailReport(cfg.Email, report, cfg.ReportLang, cfg.RetryCount, retryDelay)
 		case "telegram":
 			err = SendTelegramReport(cfg.Telegram, report, cfg.ReportLang, cfg.RetryCount, retryDelay)
+		default:
+			err = errors.New("unsupported channel")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", channel, err))
+		}
+	}
+	if len(errs) > 0 {
+		return &NotificationError{Message: strings.Join(errs, "; ")}
+	}
+	return nil
+}
+
+// SendEmailAnomaly sends a traffic anomaly alert or recovery email via SMTP with retries.
+func SendEmailAnomaly(
+	emailCfg config.EmailConfig,
+	event anomaly.AlertEvent,
+	lang string,
+	retries int,
+	retryDelay time.Duration,
+) error {
+	subject := formatter.FormatAnomalySubject(event, lang)
+	plainBody := formatter.FormatAnomalyPlainText(event, lang)
+	htmlBody := ""
+	if emailCfg.UseHTML {
+		htmlBody = formatter.FormatAnomalyHTMLEmail(event, lang)
+	}
+
+	rawMsg, err := buildEmailMIME(emailCfg, subject, plainBody, htmlBody)
+	if err != nil {
+		return &NotificationError{Message: fmt.Sprintf("SMTP anomaly email build failed: %v", err), Cause: err}
+	}
+
+	actionName := "SMTP anomaly email delivery"
+	if event.Action == anomaly.ActionRecovery {
+		actionName = "SMTP recovery email delivery"
+	}
+
+	err = withRetry(
+		func() error { return deliverSMTPFunc(emailCfg, rawMsg) },
+		retries,
+		retryDelay,
+		actionName,
+		[]string{emailCfg.Password},
+	)
+	if err != nil {
+		return err
+	}
+	slog.Info(fmt.Sprintf("Anomaly %s email sent successfully to %d recipient(s).", event.Action, len(emailCfg.Receivers)))
+	return nil
+}
+
+// SendTelegramAnomaly sends a traffic anomaly alert or recovery message to configured Telegram chats.
+func SendTelegramAnomaly(
+	tgCfg config.TelegramConfig,
+	event anomaly.AlertEvent,
+	lang string,
+	retries int,
+	retryDelay time.Duration,
+) error {
+	client, err := newTelegramHTTPClient(tgCfg)
+	if err != nil {
+		return &NotificationError{Message: err.Error(), Cause: err}
+	}
+
+	messageHTML := formatter.FormatAnomalyTelegramHTML(event, lang)
+	chunks := SplitTelegramMessage(messageHTML, TelegramMaxLen)
+
+	// Anomaly alerts always notify audibly; recovery respects TELEGRAM_DISABLE_NOTIFICATION.
+	silent := tgCfg.DisableNotification && event.Action == anomaly.ActionRecovery
+
+	for _, chatID := range tgCfg.ChatIDs {
+		for idx, chunk := range chunks {
+			cid := chatID
+			txt := chunk
+			action := fmt.Sprintf("Telegram anomaly delivery (chat=%s, part=%d/%d)", cid, idx+1, len(chunks))
+			err := withRetry(
+				func() error { return postTelegramMessage(client, tgCfg, cid, txt, silent) },
+				retries,
+				retryDelay,
+				action,
+				[]string{tgCfg.BotToken},
+			)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	slog.Info(fmt.Sprintf("Anomaly %s Telegram message sent successfully to %d chat(s).", event.Action, len(tgCfg.ChatIDs)))
+	return nil
+}
+
+// DispatchAnomalyNotifications sends an anomaly alert or recovery notification across active channels.
+func DispatchAnomalyNotifications(cfg config.Config, event anomaly.AlertEvent, channels []string) error {
+	retryDelay := time.Duration(cfg.RetryDelay * float64(time.Second))
+	var errs []string
+	for _, channel := range channels {
+		var err error
+		switch channel {
+		case "email":
+			err = SendEmailAnomaly(cfg.Email, event, cfg.ReportLang, cfg.RetryCount, retryDelay)
+		case "telegram":
+			err = SendTelegramAnomaly(cfg.Telegram, event, cfg.ReportLang, cfg.RetryCount, retryDelay)
 		default:
 			err = errors.New("unsupported channel")
 		}

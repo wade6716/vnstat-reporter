@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-08
+
+### Added
+- **Real-Time Traffic Anomaly Detection & Alerting**: Added high-frequency traffic anomaly monitoring in `--daemon` mode (`ANOMALY_ENABLED`, `ANOMALY_CHECK_INTERVAL`, default every `5m`) and single-run `--check-anomaly` CLI support (for Cron and `--dry-run` diagnostics).
+- **Dual-Granularity Sliding Windows**: Parses vnStat v2 `fiveminute` buckets alongside `hour`/`hours` (v1/v2) to evaluate configurable `ANOMALY_WINDOW` durations (5-minute multiples such as `5m`/`15m`/`30m`, or hourly `1h`/`2h`), with automatic hourly fallback when 5-minute data is unavailable and immediate in-progress window detection.
+- **Rolling Median Baseline & False-Positive Guards**: Detects spikes against the rolling historical median over `ANOMALY_BASELINE_HOURS` (default `24h`), combined with `ANOMALY_MULTIPLIER`, minimum traffic floor (`ANOMALY_MIN_TRAFFIC`), optional absolute hard cap (`ANOMALY_ABS_LIMIT`), cold-start sample protection (`ANOMALY_MIN_SAMPLES`), consecutive hit confirmation (`ANOMALY_CONSECUTIVE_HITS`), and stale-data protection.
+- **Cooldown, Escalation & Recovery Notifications**: Added a stateful incident tracker with atomic JSON persistence (`ANOMALY_STATE_FILE`), cooldown deduplication (`ANOMALY_COOLDOWN`), severity/traffic escalation override (`ANOMALY_ESCALATION_FACTOR`), 80% hysteresis anti-flap guard, and automatic recovery alerts (`ANOMALY_NOTIFY_RECOVERY`).
+- **Dedicated Bilingual Alert & Recovery Templates**: Added Plain Text, responsive HTML Email, and Telegram HTML anomaly/recovery formatters (showing window traffic, average Mbps/MBps rate, median/mean/P90 baseline, per-interface share, recent window trend table, and billing cycle quota impact), plus independent channel routing via `ANOMALY_NOTIFY_CHANNELS`.
+
 ## [2.0.1] - 2026-12-02
 
 ### Improved
@@ -38,7 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.0...v1.0.1

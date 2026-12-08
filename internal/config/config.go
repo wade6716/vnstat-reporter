@@ -79,6 +79,24 @@ func (t TelegramConfig) IsConfigured() bool {
 	return t.BotToken != "" && len(t.ChatIDs) > 0
 }
 
+// AnomalyConfig holds real-time traffic anomaly detection and alerting settings.
+type AnomalyConfig struct {
+	Enabled          bool
+	CheckInterval    time.Duration
+	Window           time.Duration
+	BaselineHours    int
+	Multiplier       float64
+	MinTraffic       float64
+	AbsLimit         float64
+	MinSamples       int
+	ConsecutiveHits  int
+	Cooldown         time.Duration
+	EscalationFactor float64
+	NotifyRecovery   bool
+	NotifyChannels   []string
+	StateFile        string
+}
+
 // Config holds the complete validated runtime configuration.
 type Config struct {
 	ServerName string
@@ -110,6 +128,7 @@ type Config struct {
 	LogFile        string
 	ScheduleTimes  []ScheduleTime
 	RunOnStart     bool
+	Anomaly        AnomalyConfig
 	ExtraEnvSource string
 }
 
@@ -151,6 +170,18 @@ func (c Config) ValidateChannels(selectedChannels []string) ([]string, error) {
 	out := make([]string, len(channels))
 	copy(out, channels)
 	return out, nil
+}
+
+// ResolveAnomalyChannels determines and validates the notification channels for anomaly alerts.
+// Precedence: CLI selectedChannels > ANOMALY_NOTIFY_CHANNELS > NOTIFY_CHANNELS.
+func (c Config) ResolveAnomalyChannels(selectedChannels []string) ([]string, error) {
+	if selectedChannels != nil {
+		return c.ValidateChannels(selectedChannels)
+	}
+	if len(c.Anomaly.NotifyChannels) > 0 {
+		return c.ValidateChannels(c.Anomaly.NotifyChannels)
+	}
+	return c.ValidateChannels(nil)
 }
 
 func parseBool(raw string, defaultVal bool) (bool, error) {
@@ -216,6 +247,159 @@ func parseCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// parseDurationMinutes parses either a Go duration string (e.g. "5m", "1h", "90m")
+// or a plain integer number of minutes (e.g. "5", "60").
+func parseDurationMinutes(raw string, defaultVal time.Duration, name string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal, nil
+	}
+	if mins, err := strconv.Atoi(trimmed); err == nil {
+		return time.Duration(mins) * time.Minute, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, configErrf("%s must be a duration (e.g. 5m, 15m, 1h) or integer minutes, got: %q", name, raw)
+	}
+	return d, nil
+}
+
+func loadAnomalyConfig() (AnomalyConfig, error) {
+	enabled, err := parseBool(os.Getenv("ANOMALY_ENABLED"), false)
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+
+	checkInterval, err := parseDurationMinutes(os.Getenv("ANOMALY_CHECK_INTERVAL"), 5*time.Minute, "ANOMALY_CHECK_INTERVAL")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if checkInterval < time.Minute {
+		return AnomalyConfig{}, configErrf("ANOMALY_CHECK_INTERVAL must be at least 1m, got: %s", checkInterval)
+	}
+
+	window, err := parseDurationMinutes(os.Getenv("ANOMALY_WINDOW"), 15*time.Minute, "ANOMALY_WINDOW")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if window < 5*time.Minute {
+		return AnomalyConfig{}, configErrf("ANOMALY_WINDOW must be at least 5m, got: %s", window)
+	}
+	if window < time.Hour {
+		if window%(5*time.Minute) != 0 {
+			return AnomalyConfig{}, configErrf("ANOMALY_WINDOW under 1h must be a multiple of 5m (e.g. 5m, 15m, 30m), got: %s", window)
+		}
+	} else {
+		if window%time.Hour != 0 {
+			return AnomalyConfig{}, configErrf("ANOMALY_WINDOW >= 1h must be a multiple of 1h (e.g. 1h, 2h), got: %s", window)
+		}
+	}
+
+	baselineHours, err := parseInt(os.Getenv("ANOMALY_BASELINE_HOURS"), 24, "ANOMALY_BASELINE_HOURS")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if baselineHours < 1 {
+		return AnomalyConfig{}, configErrf("ANOMALY_BASELINE_HOURS must be at least 1, got: %d", baselineHours)
+	}
+
+	multiplier, err := parseFloat(os.Getenv("ANOMALY_MULTIPLIER"), 5.0, "ANOMALY_MULTIPLIER")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if multiplier < 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_MULTIPLIER cannot be negative, got: %g", multiplier)
+	}
+
+	minTraffic, err := parseFloat(os.Getenv("ANOMALY_MIN_TRAFFIC"), 1.0, "ANOMALY_MIN_TRAFFIC")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if minTraffic < 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_MIN_TRAFFIC cannot be negative, got: %g", minTraffic)
+	}
+
+	absLimit, err := parseFloat(os.Getenv("ANOMALY_ABS_LIMIT"), 0.0, "ANOMALY_ABS_LIMIT")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if absLimit < 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_ABS_LIMIT cannot be negative, got: %g", absLimit)
+	}
+
+	if enabled && multiplier == 0 && absLimit == 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_ENABLED=true requires either ANOMALY_MULTIPLIER > 0 or ANOMALY_ABS_LIMIT > 0.")
+	}
+
+	minSamples, err := parseInt(os.Getenv("ANOMALY_MIN_SAMPLES"), 6, "ANOMALY_MIN_SAMPLES")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if minSamples < 1 {
+		return AnomalyConfig{}, configErrf("ANOMALY_MIN_SAMPLES must be at least 1, got: %d", minSamples)
+	}
+
+	consecutiveHits, err := parseInt(os.Getenv("ANOMALY_CONSECUTIVE_HITS"), 1, "ANOMALY_CONSECUTIVE_HITS")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if consecutiveHits < 1 {
+		return AnomalyConfig{}, configErrf("ANOMALY_CONSECUTIVE_HITS must be at least 1, got: %d", consecutiveHits)
+	}
+
+	cooldown, err := parseDurationMinutes(os.Getenv("ANOMALY_COOLDOWN"), 60*time.Minute, "ANOMALY_COOLDOWN")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if cooldown < 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_COOLDOWN cannot be negative, got: %s", cooldown)
+	}
+
+	escalationFactor, err := parseFloat(os.Getenv("ANOMALY_ESCALATION_FACTOR"), 2.0, "ANOMALY_ESCALATION_FACTOR")
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+	if escalationFactor < 0 {
+		return AnomalyConfig{}, configErrf("ANOMALY_ESCALATION_FACTOR cannot be negative, got: %g", escalationFactor)
+	}
+
+	notifyRecovery, err := parseBool(os.Getenv("ANOMALY_NOTIFY_RECOVERY"), true)
+	if err != nil {
+		return AnomalyConfig{}, err
+	}
+
+	rawAnomalyChannels := parseCSV(os.Getenv("ANOMALY_NOTIFY_CHANNELS"))
+	var anomalyChannels []string
+	for _, ch := range rawAnomalyChannels {
+		lower := strings.ToLower(ch)
+		if !slices.Contains(ValidChannels, lower) {
+			return AnomalyConfig{}, configErrf("Unsupported ANOMALY_NOTIFY_CHANNELS value: %q. Choose from %v.", ch, ValidChannels)
+		}
+		if !slices.Contains(anomalyChannels, lower) {
+			anomalyChannels = append(anomalyChannels, lower)
+		}
+	}
+
+	stateFile := strings.TrimSpace(os.Getenv("ANOMALY_STATE_FILE"))
+
+	return AnomalyConfig{
+		Enabled:          enabled,
+		CheckInterval:    checkInterval,
+		Window:           window,
+		BaselineHours:    baselineHours,
+		Multiplier:       multiplier,
+		MinTraffic:       minTraffic,
+		AbsLimit:         absLimit,
+		MinSamples:       minSamples,
+		ConsecutiveHits:  consecutiveHits,
+		Cooldown:         cooldown,
+		EscalationFactor: escalationFactor,
+		NotifyRecovery:   notifyRecovery,
+		NotifyChannels:   anomalyChannels,
+		StateFile:        stateFile,
+	}, nil
 }
 
 func loadLocation(name string, envName string) (*time.Location, error) {
@@ -541,6 +725,11 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 		return Config{}, err
 	}
 
+	anomalyCfg, err := loadAnomalyConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
 		ServerName:           serverName,
 		Interfaces:           interfaces,
@@ -567,6 +756,7 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 		LogFile:              logFile,
 		ScheduleTimes:        scheduleTimes,
 		RunOnStart:           runOnStart,
+		Anomaly:              anomalyCfg,
 		ExtraEnvSource:       envSource,
 	}
 

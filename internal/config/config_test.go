@@ -112,3 +112,139 @@ func TestInvalidConfigsReturnConfigError(t *testing.T) {
 		})
 	}
 }
+
+func clearAnomalyEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"ANOMALY_ENABLED", "ANOMALY_CHECK_INTERVAL", "ANOMALY_WINDOW",
+		"ANOMALY_BASELINE_HOURS", "ANOMALY_MULTIPLIER", "ANOMALY_MIN_TRAFFIC",
+		"ANOMALY_ABS_LIMIT", "ANOMALY_MIN_SAMPLES", "ANOMALY_CONSECUTIVE_HITS",
+		"ANOMALY_COOLDOWN", "ANOMALY_ESCALATION_FACTOR", "ANOMALY_NOTIFY_RECOVERY",
+		"ANOMALY_NOTIFY_CHANNELS", "ANOMALY_STATE_FILE",
+		"NOTIFY_CHANNELS", "SMTP_SERVER", "SMTP_USER", "SMTP_PASS", "RECEIVER_EMAIL",
+		"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+	} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+}
+
+func TestAnomalyConfigDefaultsCustomAndChannelResolution(t *testing.T) {
+	clearAnomalyEnv(t)
+
+	// Defaults
+	tmpDir := t.TempDir()
+	emptyEnv := filepath.Join(tmpDir, "default.env")
+	if err := os.WriteFile(emptyEnv, []byte(""), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgDef, err := Load(emptyEnv, false)
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfgDef.Anomaly.Enabled {
+		t.Errorf("default Anomaly.Enabled = true, want false")
+	}
+	if cfgDef.Anomaly.CheckInterval.Minutes() != 5 || cfgDef.Anomaly.Window.Minutes() != 15 {
+		t.Errorf("default CheckInterval=%s Window=%s, want 5m/15m", cfgDef.Anomaly.CheckInterval, cfgDef.Anomaly.Window)
+	}
+	if cfgDef.Anomaly.BaselineHours != 24 || cfgDef.Anomaly.Multiplier != 5.0 || cfgDef.Anomaly.MinTraffic != 1.0 {
+		t.Errorf("unexpected anomaly defaults: %+v", cfgDef.Anomaly)
+	}
+	if cfgDef.Anomaly.Cooldown.Minutes() != 60 || cfgDef.Anomaly.EscalationFactor != 2.0 || !cfgDef.Anomaly.NotifyRecovery {
+		t.Errorf("unexpected cooldown/recovery defaults: %+v", cfgDef.Anomaly)
+	}
+
+	// Custom with integer minutes & duration strings + channel override
+	clearAnomalyEnv(t)
+	customEnv := filepath.Join(tmpDir, "custom.env")
+	content := `
+ANOMALY_ENABLED=true
+ANOMALY_CHECK_INTERVAL=10
+ANOMALY_WINDOW=1h
+ANOMALY_BASELINE_HOURS=48
+ANOMALY_MULTIPLIER=4.5
+ANOMALY_MIN_TRAFFIC=2.5
+ANOMALY_ABS_LIMIT=20
+ANOMALY_MIN_SAMPLES=4
+ANOMALY_CONSECUTIVE_HITS=2
+ANOMALY_COOLDOWN=90
+ANOMALY_ESCALATION_FACTOR=1.8
+ANOMALY_NOTIFY_RECOVERY=false
+ANOMALY_NOTIFY_CHANNELS=email
+ANOMALY_STATE_FILE=/tmp/custom-anomaly.json
+SMTP_SERVER=smtp.example.com
+SMTP_USER=bot@example.com
+SMTP_PASS=secret
+RECEIVER_EMAIL=ops@example.com
+TELEGRAM_BOT_TOKEN=123:abc
+TELEGRAM_CHAT_ID=1001
+`
+	if err := os.WriteFile(customEnv, []byte(content), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfg, err := Load(customEnv, true)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if !cfg.Anomaly.Enabled || cfg.Anomaly.CheckInterval.Minutes() != 10 || cfg.Anomaly.Window.Hours() != 1 {
+		t.Errorf("custom anomaly timing mismatch: %+v", cfg.Anomaly)
+	}
+	if cfg.Anomaly.AbsLimit != 20 || cfg.Anomaly.ConsecutiveHits != 2 || cfg.Anomaly.Cooldown.Minutes() != 90 {
+		t.Errorf("custom anomaly threshold mismatch: %+v", cfg.Anomaly)
+	}
+	if cfg.Anomaly.NotifyRecovery {
+		t.Errorf("NotifyRecovery = true, want false")
+	}
+	if cfg.Anomaly.StateFile != "/tmp/custom-anomaly.json" {
+		t.Errorf("StateFile = %q", cfg.Anomaly.StateFile)
+	}
+
+	// Default report channels has both email and telegram; anomaly channels resolves to email only
+	chAnomaly, err := cfg.ResolveAnomalyChannels(nil)
+	if err != nil {
+		t.Fatalf("ResolveAnomalyChannels: %v", err)
+	}
+	if len(chAnomaly) != 1 || chAnomaly[0] != "email" {
+		t.Errorf("ResolveAnomalyChannels(nil) = %v, want [email]", chAnomaly)
+	}
+	// CLI override takes precedence
+	chOverride, err := cfg.ResolveAnomalyChannels([]string{"telegram"})
+	if err != nil {
+		t.Fatalf("ResolveAnomalyChannels override: %v", err)
+	}
+	if len(chOverride) != 1 || chOverride[0] != "telegram" {
+		t.Errorf("ResolveAnomalyChannels([telegram]) = %v, want [telegram]", chOverride)
+	}
+}
+
+func TestInvalidAnomalyConfigs(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+	}{
+		{"interval too short", "ANOMALY_CHECK_INTERVAL=30s\n"},
+		{"window under 5m", "ANOMALY_WINDOW=3m\n"},
+		{"window not multiple of 5m", "ANOMALY_WINDOW=12m\n"},
+		{"window over 1h not multiple of 1h", "ANOMALY_WINDOW=90m\n"},
+		{"enabled with both rules disabled", "ANOMALY_ENABLED=true\nANOMALY_MULTIPLIER=0\nANOMALY_ABS_LIMIT=0\n"},
+		{"negative multiplier", "ANOMALY_MULTIPLIER=-1\n"},
+		{"unsupported anomaly channel", "ANOMALY_NOTIFY_CHANNELS=slack\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAnomalyEnv(t)
+			tmpDir := t.TempDir()
+			envPath := filepath.Join(tmpDir, ".env")
+			if err := os.WriteFile(envPath, []byte(tc.env), 0o600); err != nil {
+				t.Fatalf("write env: %v", err)
+			}
+			_, err := Load(envPath, false)
+			var cfgErr *ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Errorf("expected *ConfigError for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}

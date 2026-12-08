@@ -67,3 +67,41 @@ func TestDaemonRunOnStartAndGracefulStop(t *testing.T) {
 		t.Errorf("calls = %d, want 1", calls)
 	}
 }
+
+func TestDaemonWithPeriodicAnomalyChecks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reportCalls := 0
+	anomalyCalls := 0
+
+	rc := RunDaemonWithOptions(ctx, DaemonOptions{
+		RunReport: func() int {
+			reportCalls++
+			return 0
+		},
+		Location:      time.UTC,
+		TimezoneName:  "UTC",
+		ScheduleTimes: []config.ScheduleTime{{Hour: 23, Minute: 59}},
+		RunOnStart:    false,
+		AnomalyCheck: func() int {
+			anomalyCalls++
+			if anomalyCalls >= 3 {
+				cancel()
+			}
+			return 0
+		},
+		AnomalyInterval: 15 * time.Millisecond,
+		AnomalySummary:  "interval=15ms",
+	})
+
+	if rc != 0 {
+		t.Errorf("RunDaemonWithOptions rc = %d, want 0", rc)
+	}
+	if reportCalls != 0 {
+		t.Errorf("reportCalls = %d, want 0", reportCalls)
+	}
+	if anomalyCalls < 3 {
+		t.Errorf("anomalyCalls = %d, want >= 3", anomalyCalls)
+	}
+}

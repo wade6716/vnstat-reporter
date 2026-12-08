@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wade6716/vnstat-reporter/internal/analytics"
+	"github.com/wade6716/vnstat-reporter/internal/anomaly"
 	"github.com/wade6716/vnstat-reporter/internal/billing"
 	"github.com/wade6716/vnstat-reporter/internal/config"
 	"github.com/wade6716/vnstat-reporter/internal/formatter"
@@ -28,8 +29,11 @@ import (
 
 var validFormats = []string{"text", "html", "telegram"}
 
-// fetchRawInterfacesFunc is overridable in unit tests.
-var fetchRawInterfacesFunc = vnstat.FetchRawInterfaces
+// fetchRawInterfacesFunc and nowUTCFunc are overridable in unit tests.
+var (
+	fetchRawInterfacesFunc = vnstat.FetchRawInterfaces
+	nowUTCFunc             = func() time.Time { return time.Now().UTC() }
+)
 
 type channelFlag struct {
 	values []string
@@ -195,33 +199,177 @@ func executeOnce(
 	return 0
 }
 
-// Run parses CLI arguments, loads configuration, and executes a single report or daemon scheduler.
+func buildCycleContext(
+	cfg config.Config,
+	rawByIface map[string]vnstat.Payload,
+	nowUTC time.Time,
+) *anomaly.CycleContext {
+	nowInResetTZ := nowUTC.In(cfg.ResetTZ)
+	today := billing.DateFromTime(nowInResetTZ)
+	cycle, err := billing.GetBillingCycle(today, cfg.ResetDay)
+	if err != nil {
+		return nil
+	}
+	ifaceResults, err := vnstat.AggregateRawInterfaces(
+		rawByIface,
+		cfg.Interfaces,
+		cycle.StartDate,
+		cycle.ReferenceDate,
+		cfg.ResetTZ,
+		cfg.VnstatTZ,
+		nowUTC,
+	)
+	if err != nil {
+		return nil
+	}
+	var totalTB vnstat.TrafficBytes
+	for _, r := range ifaceResults {
+		totalTB = totalTB.Add(r.CycleTotal)
+	}
+	billBytes, err := analytics.BillableBytes(totalTB, cfg.BillingMode)
+	if err != nil {
+		return nil
+	}
+	cycleBillable := analytics.BytesToUnit(billBytes, cfg.UnitDivisor())
+	ctx := &anomaly.CycleContext{
+		CycleStart:    cycle.StartDate.String(),
+		CycleEnd:      cycle.EndDate.String(),
+		CycleBillable: cycleBillable,
+		MonthlyLimit:  cfg.MonthlyLimit,
+	}
+	if cfg.MonthlyLimit > 0 {
+		pct := (cycleBillable / cfg.MonthlyLimit) * 100.0
+		ctx.UsagePct = &pct
+	}
+	return ctx
+}
+
+func executeAnomalyCheck(
+	cfg config.Config,
+	anomalyChannels []string,
+	lang string,
+	dryRun bool,
+	outputFormat string,
+	store *anomaly.StateStore,
+	stdout io.Writer,
+) int {
+	nowUTC := nowUTCFunc()
+
+	rawByIface, err := fetchRawInterfacesFunc(cfg.VnstatBin, cfg.Interfaces)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Anomaly check failed to read traffic from vnStat: %v", err))
+		return 1
+	}
+
+	series, err := vnstat.ExtractRawSeries(rawByIface, cfg.Interfaces, cfg.VnstatTZ)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Anomaly check failed to parse vnStat time-series: %v", err))
+		return 1
+	}
+
+	cycleCtx := buildCycleContext(cfg, rawByIface, nowUTC)
+
+	eval, err := anomaly.Evaluate(cfg, series, cycleCtx, nowUTC)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Anomaly evaluation failed: %v", err))
+		return 1
+	}
+
+	if eval.FallbackToHourly {
+		slog.Warn("vnStat returned no 5-minute buckets; fell back to hourly granularity (1h window).")
+	}
+
+	prevState, err := store.Load()
+	if err != nil {
+		slog.Warn(fmt.Sprintf("Failed to load anomaly state (%v); resetting state.", err))
+		prevState = anomaly.State{}
+	}
+
+	nextState, event := anomaly.EvaluateTransition(prevState, eval, cfg.Anomaly, nowUTC)
+
+	if dryRun {
+		if event.Action == anomaly.ActionAlert || event.Action == anomaly.ActionRecovery {
+			switch outputFormat {
+			case "html":
+				fmt.Fprintln(stdout, formatter.FormatAnomalyHTMLEmail(event, lang))
+			case "telegram":
+				fmt.Fprintln(stdout, formatter.FormatAnomalyTelegramHTML(event, lang))
+			default:
+				fmt.Fprintf(stdout, "Subject: %s\n\n", formatter.FormatAnomalySubject(event, lang))
+				fmt.Fprintln(stdout, formatter.FormatAnomalyPlainText(event, lang))
+			}
+		} else {
+			fmt.Fprintln(stdout, formatter.FormatAnomalyCheckDiagnostic(event, lang))
+		}
+		return 0
+	}
+
+	switch event.Action {
+	case anomaly.ActionAlert, anomaly.ActionRecovery:
+		effectiveCfg := cfg
+		effectiveCfg.ReportLang = lang
+		if err := notifier.DispatchAnomalyNotifications(effectiveCfg, event, anomalyChannels); err != nil {
+			slog.Error(fmt.Sprintf("Anomaly %s notification delivery failed: %v", event.Action, err))
+			return 1
+		}
+		slog.Info(fmt.Sprintf(
+			"Anomaly %s dispatched (reason=%s, window=%s, traffic=%.2f %s, baseline=%.2f %s).",
+			event.Action, event.Reason, anomaly.FormatDurationCompact(eval.Window),
+			eval.CurrentWindow.Billable, eval.TrafficUnit, eval.BaselineMedian, eval.TrafficUnit,
+		))
+	case anomaly.ActionSuppress:
+		slog.Info(fmt.Sprintf(
+			"Anomaly ongoing but suppressed within cooldown (window=%s, traffic=%.2f %s, baseline=%.2f %s).",
+			anomaly.FormatDurationCompact(eval.Window),
+			eval.CurrentWindow.Billable, eval.TrafficUnit, eval.BaselineMedian, eval.TrafficUnit,
+		))
+	default:
+		if eval.SkippedReason == "stale_data" || eval.SkippedReason == "no_data" {
+			slog.Warn(fmt.Sprintf("Anomaly check skipped (%s).", eval.SkippedReason))
+		} else {
+			slog.Debug(fmt.Sprintf(
+				"Anomaly check %s (window=%s, traffic=%.2f %s, baseline=%.2f %s, samples=%d).",
+				event.Reason, anomaly.FormatDurationCompact(eval.Window),
+				eval.CurrentWindow.Billable, eval.TrafficUnit, eval.BaselineMedian, eval.TrafficUnit, eval.BaselineSamples,
+			))
+		}
+	}
+
+	if err := store.Save(nextState); err != nil {
+		slog.Warn(fmt.Sprintf("Failed to persist anomaly state to %q: %v (continuing with in-memory state).", store.Path(), err))
+	}
+	return 0
+}
+
+// Run parses CLI arguments, loads configuration, and executes a single report, anomaly check, or daemon scheduler.
 func Run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vnstat-reporter", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var (
-		showVersion bool
-		envPath     string
-		dryRun      bool
-		formatFlag  string
-		dateFlag    string
-		prevCycle   bool
-		channels    channelFlag
-		langFlag    string
-		daemonMode  bool
-		verbose     bool
+		showVersion  bool
+		envPath      string
+		dryRun       bool
+		formatFlag   string
+		dateFlag     string
+		prevCycle    bool
+		channels     channelFlag
+		langFlag     string
+		daemonMode   bool
+		checkAnomaly bool
+		verbose      bool
 	)
 
 	fs.BoolVar(&showVersion, "version", false, "Show program's version number and exit.")
 	fs.StringVar(&envPath, "env", "", "Path to custom .env file.")
-	fs.BoolVar(&dryRun, "dry-run", false, "Print the formatted report to stdout without sending any notifications.")
+	fs.BoolVar(&dryRun, "dry-run", false, "Print the formatted report/alert to stdout without sending any notifications.")
 	fs.StringVar(&formatFlag, "format", "text", "Preview output format when using --dry-run (text, html, telegram).")
 	fs.StringVar(&dateFlag, "date", "", "Override report cutoff date in YYYY-MM-DD (interpreted in RESET_TIMEZONE).")
 	fs.BoolVar(&prevCycle, "prev-cycle", false, "Generate a closing report for the previous complete billing cycle.")
 	fs.Var(&channels, "channel", fmt.Sprintf("Override notification channel(s) (%s; comma-separated or repeatable).", strings.Join(config.ValidChannels, ", ")))
 	fs.StringVar(&langFlag, "lang", "", "Override report language (zh or en).")
-	fs.BoolVar(&daemonMode, "daemon", false, "Run continuously using the built-in timezone-aware scheduler (SCHEDULE_TIME in RESET_TIMEZONE).")
+	fs.BoolVar(&daemonMode, "daemon", false, "Run continuously using the built-in timezone-aware scheduler (SCHEDULE_TIME in RESET_TIMEZONE, plus anomaly monitor if ANOMALY_ENABLED=true).")
+	fs.BoolVar(&checkAnomaly, "check-anomaly", false, "Run a single real-time traffic anomaly check and exit (ideal for Cron or --dry-run testing).")
 	fs.BoolVar(&verbose, "verbose", false, "Enable verbose debug logging.")
 	fs.BoolVar(&verbose, "v", false, "Enable verbose debug logging (shorthand).")
 
@@ -229,9 +377,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: vnstat-reporter [-h] [--version] [--env ENV] [--dry-run]")
 		fmt.Fprintln(stderr, "                       [--format {text,html,telegram}] [--date DATE]")
 		fmt.Fprintln(stderr, "                       [--prev-cycle] [--channel CHANNEL] [--lang {zh,en}]")
-		fmt.Fprintln(stderr, "                       [--daemon] [-v]")
+		fmt.Fprintln(stderr, "                       [--check-anomaly] [--daemon] [-v]")
 		fmt.Fprintln(stderr, "")
-		fmt.Fprintln(stderr, "Timezone-aware server network traffic daily report and billing cycle monitor built on vnStat.")
+		fmt.Fprintln(stderr, "Timezone-aware server network traffic daily report, billing cycle, and real-time anomaly monitor built on vnStat.")
 		fmt.Fprintln(stderr, "")
 		fmt.Fprintln(stderr, "options:")
 		fs.PrintDefaults()
@@ -251,6 +399,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "Unexpected positional argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	if checkAnomaly && daemonMode {
+		fmt.Fprintln(stderr, "Argument error: --check-anomaly cannot be combined with --daemon.")
 		return 2
 	}
 
@@ -297,12 +450,39 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		selectedChannels = channels.values
 	}
 
+	statePath := anomaly.ResolveStatePath(cfg.Anomaly.StateFile, cfg.ServerName)
+	anomalyStore := anomaly.NewStateStore(statePath)
+
+	if checkAnomaly {
+		if cfg.Anomaly.Multiplier == 0 && cfg.Anomaly.AbsLimit == 0 {
+			slog.Error("Configuration error: --check-anomaly requires either ANOMALY_MULTIPLIER > 0 or ANOMALY_ABS_LIMIT > 0.")
+			return 2
+		}
+		var anomalyChannels []string
+		if !dryRun {
+			anomalyChannels, err = cfg.ResolveAnomalyChannels(selectedChannels)
+			if err != nil {
+				slog.Error(fmt.Sprintf("Configuration error: %v", err))
+				return 2
+			}
+		}
+		return executeAnomalyCheck(cfg, anomalyChannels, lang, dryRun, formatFlag, anomalyStore, stdout)
+	}
+
 	var activeChannels []string
+	var anomalyChannels []string
 	if !dryRun {
 		activeChannels, err = cfg.ValidateChannels(selectedChannels)
 		if err != nil {
 			slog.Error(fmt.Sprintf("Configuration error: %v", err))
 			return 2
+		}
+		if daemonMode && cfg.Anomaly.Enabled {
+			anomalyChannels, err = cfg.ResolveAnomalyChannels(selectedChannels)
+			if err != nil {
+				slog.Error(fmt.Sprintf("Configuration error: %v", err))
+				return 2
+			}
 		}
 	}
 
@@ -322,14 +502,32 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if daemonMode {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return scheduler.RunDaemon(
-			ctx,
-			runJob,
-			cfg.ResetTZ,
-			cfg.ResetTimezoneName,
-			cfg.ScheduleTimes,
-			cfg.RunOnStart,
-		)
+
+		opts := scheduler.DaemonOptions{
+			RunReport:     runJob,
+			Location:      cfg.ResetTZ,
+			TimezoneName:  cfg.ResetTimezoneName,
+			ScheduleTimes: cfg.ScheduleTimes,
+			RunOnStart:    cfg.RunOnStart,
+		}
+		if cfg.Anomaly.Enabled {
+			opts.AnomalyInterval = cfg.Anomaly.CheckInterval
+			opts.AnomalySummary = fmt.Sprintf(
+				"interval=%s, window=%s, baseline=%dh, multiplier=%.1fx, min=%.2f %s, cooldown=%s, channels=%s",
+				anomaly.FormatDurationCompact(cfg.Anomaly.CheckInterval),
+				anomaly.FormatDurationCompact(cfg.Anomaly.Window),
+				cfg.Anomaly.BaselineHours,
+				cfg.Anomaly.Multiplier,
+				cfg.Anomaly.MinTraffic,
+				cfg.TrafficUnit,
+				anomaly.FormatDurationCompact(cfg.Anomaly.Cooldown),
+				strings.Join(anomalyChannels, ","),
+			)
+			opts.AnomalyCheck = func() int {
+				return executeAnomalyCheck(cfg, anomalyChannels, lang, dryRun, formatFlag, anomalyStore, stdout)
+			}
+		}
+		return scheduler.RunDaemonWithOptions(ctx, opts)
 	}
 
 	return runJob()

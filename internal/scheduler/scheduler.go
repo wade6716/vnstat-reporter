@@ -65,6 +65,18 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%ds", secs)
 }
 
+// DaemonOptions configures the built-in daemon scheduler for daily reports and optional anomaly monitoring.
+type DaemonOptions struct {
+	RunReport       func() int
+	Location        *time.Location
+	TimezoneName    string
+	ScheduleTimes   []config.ScheduleTime
+	RunOnStart      bool
+	AnomalyCheck    func() int
+	AnomalyInterval time.Duration
+	AnomalySummary  string
+}
+
 // RunDaemon executes runOnce daily at scheduleTimes in loc until ctx is cancelled.
 func RunDaemon(
 	ctx context.Context,
@@ -74,25 +86,55 @@ func RunDaemon(
 	scheduleTimes []config.ScheduleTime,
 	runOnStart bool,
 ) int {
-	parts := make([]string, len(scheduleTimes))
-	for i, st := range scheduleTimes {
+	return RunDaemonWithOptions(ctx, DaemonOptions{
+		RunReport:     runOnce,
+		Location:      loc,
+		TimezoneName:  tzName,
+		ScheduleTimes: scheduleTimes,
+		RunOnStart:    runOnStart,
+	})
+}
+
+// RunDaemonWithOptions runs daily scheduled reports and optional high-frequency anomaly checks
+// in a single coordinated event loop until ctx is cancelled.
+func RunDaemonWithOptions(ctx context.Context, opts DaemonOptions) int {
+	parts := make([]string, len(opts.ScheduleTimes))
+	for i, st := range opts.ScheduleTimes {
 		parts[i] = st.String()
 	}
 	slog.Info(fmt.Sprintf(
 		"Scheduler started (timezone=%s, schedule=%s, run_on_start=%t).",
-		tzName, strings.Join(parts, ", "), runOnStart,
+		opts.TimezoneName, strings.Join(parts, ", "), opts.RunOnStart,
 	))
 
-	if runOnStart && ctx.Err() == nil {
+	if opts.RunOnStart && opts.RunReport != nil && ctx.Err() == nil {
 		slog.Info("RUN_ON_START is enabled; executing initial report now...")
-		if rc := runOnce(); rc != 0 {
+		if rc := opts.RunReport(); rc != 0 {
 			slog.Warn(fmt.Sprintf("Initial report exited with code %d; scheduler will continue.", rc))
 		}
 	}
 
+	var anomalyTicker *time.Ticker
+	var anomalyCh <-chan time.Time
+	if opts.AnomalyCheck != nil && opts.AnomalyInterval > 0 {
+		summary := opts.AnomalySummary
+		if summary == "" {
+			summary = fmt.Sprintf("interval=%s", opts.AnomalyInterval)
+		}
+		slog.Info(fmt.Sprintf("Anomaly monitor started (%s).", summary))
+		if ctx.Err() == nil {
+			if rc := opts.AnomalyCheck(); rc != 0 {
+				slog.Warn(fmt.Sprintf("Initial anomaly check exited with code %d; monitor will continue.", rc))
+			}
+		}
+		anomalyTicker = time.NewTicker(opts.AnomalyInterval)
+		defer anomalyTicker.Stop()
+		anomalyCh = anomalyTicker.C
+	}
+
 	for ctx.Err() == nil {
-		nowInTZ := time.Now().UTC().In(loc)
-		nextRun, err := ComputeNextRun(nowInTZ, scheduleTimes, loc)
+		nowInTZ := time.Now().UTC().In(opts.Location)
+		nextRun, err := ComputeNextRun(nowInTZ, opts.ScheduleTimes, opts.Location)
 		if err != nil {
 			slog.Error(fmt.Sprintf("Scheduler error: %v", err))
 			return 1
@@ -107,21 +149,36 @@ func RunDaemon(
 			formatDuration(waitDur),
 		))
 
-		timer := time.NewTimer(waitDur)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			slog.Info("Scheduler stopped.")
-			return 0
-		case <-timer.C:
+		reportTimer := time.NewTimer(waitDur)
+		triggeredReport := false
+		for !triggeredReport {
+			select {
+			case <-ctx.Done():
+				reportTimer.Stop()
+				slog.Info("Scheduler stopped.")
+				return 0
+			case <-anomalyCh:
+				if ctx.Err() != nil {
+					reportTimer.Stop()
+					slog.Info("Scheduler stopped.")
+					return 0
+				}
+				if rc := opts.AnomalyCheck(); rc != 0 {
+					slog.Warn(fmt.Sprintf("Periodic anomaly check exited with code %d; monitor will continue.", rc))
+				}
+			case <-reportTimer.C:
+				triggeredReport = true
+			}
 		}
 
 		if ctx.Err() != nil {
 			break
 		}
 		slog.Info("Triggering scheduled report...")
-		if rc := runOnce(); rc != 0 {
-			slog.Error(fmt.Sprintf("Scheduled report failed with exit code %d; waiting for next cycle.", rc))
+		if opts.RunReport != nil {
+			if rc := opts.RunReport(); rc != 0 {
+				slog.Error(fmt.Sprintf("Scheduled report failed with exit code %d; waiting for next cycle.", rc))
+			}
 		}
 	}
 

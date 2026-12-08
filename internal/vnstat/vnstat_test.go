@@ -211,3 +211,66 @@ func TestEmptyInterfacesReturnsVnstatError(t *testing.T) {
 		t.Fatalf("expected *VnstatError, got %v", err)
 	}
 }
+
+func TestExtractInterfaceSeriesFiveMinuteAndV1Hours(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	rawV2 := `{
+		"jsonversion": "2",
+		"interfaces": [{
+			"name": "eth0",
+			"traffic": {
+				"fiveminute": [
+					{"date":{"year":2026,"month":12,"day":7},"time":{"hour":14,"minute":10},"rx":200,"tx":300},
+					{"date":{"year":2026,"month":12,"day":7},"time":{"hour":14,"minute":5},"rx":100,"tx":150},
+					{"date":{"year":2026,"month":12,"day":7},"time":{"hour":14,"minute":5},"rx":50,"tx":50}
+				],
+				"hour": [
+					{"date":{"year":2026,"month":12,"day":7},"time":{"hour":14,"minute":0},"rx":1000,"tx":2000}
+				]
+			}
+		}]
+	}`
+	var p2 Payload
+	if err := json.Unmarshal([]byte(rawV2), &p2); err != nil {
+		t.Fatalf("unmarshal v2: %v", err)
+	}
+	s2, err := ExtractInterfaceSeries(p2, "eth0", shanghai)
+	if err != nil {
+		t.Fatalf("ExtractInterfaceSeries v2: %v", err)
+	}
+	if len(s2.FiveMinute) != 2 {
+		t.Fatalf("len(FiveMinute) = %d, want 2", len(s2.FiveMinute))
+	}
+	// Sorted ascending and merged duplicate 14:05 CST (06:05 UTC)
+	wantFirstTime := time.Date(2026, time.December, 7, 6, 5, 0, 0, time.UTC)
+	if !s2.FiveMinute[0].StartUTC.Equal(wantFirstTime) {
+		t.Errorf("first bucket time = %s, want %s", s2.FiveMinute[0].StartUTC, wantFirstTime)
+	}
+	if s2.FiveMinute[0].Traffic != (TrafficBytes{Rx: 150, Tx: 200}) {
+		t.Errorf("merged 14:05 traffic = %+v, want {150 200}", s2.FiveMinute[0].Traffic)
+	}
+	if len(s2.Hourly) != 1 || s2.Hourly[0].Traffic != (TrafficBytes{Rx: 1000, Tx: 2000}) {
+		t.Errorf("hourly buckets = %+v", s2.Hourly)
+	}
+
+	// v1 JSON with "hours" in KiB
+	rawV1 := `{"jsonversion":"1","interfaces":[{"id":"eth0","traffic":{"hours":[{"date":{"year":2026,"month":12,"day":7},"time":{"hour":10,"minute":0},"rx":10,"tx":20}]}}]}`
+	var p1 Payload
+	if err := json.Unmarshal([]byte(rawV1), &p1); err != nil {
+		t.Fatalf("unmarshal v1: %v", err)
+	}
+	s1, err := ExtractInterfaceSeries(p1, "eth0", time.UTC)
+	if err != nil {
+		t.Fatalf("ExtractInterfaceSeries v1: %v", err)
+	}
+	if len(s1.FiveMinute) != 0 {
+		t.Errorf("v1 FiveMinute = %d, want 0", len(s1.FiveMinute))
+	}
+	if len(s1.Hourly) != 1 || s1.Hourly[0].Traffic != (TrafficBytes{Rx: 10 * 1024, Tx: 20 * 1024}) {
+		t.Errorf("v1 Hourly = %+v", s1.Hourly)
+	}
+}

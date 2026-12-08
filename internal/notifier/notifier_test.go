@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wade6716/vnstat-reporter/internal/analytics"
+	"github.com/wade6716/vnstat-reporter/internal/anomaly"
 	"github.com/wade6716/vnstat-reporter/internal/billing"
 	"github.com/wade6716/vnstat-reporter/internal/config"
 	"github.com/wade6716/vnstat-reporter/internal/vnstat"
@@ -205,5 +206,98 @@ func TestEmailRetryAndMIMEBuild(t *testing.T) {
 	}
 	if !strings.Contains(capturedMIME, "multipart/alternative") || !strings.Contains(capturedMIME, "text/html") {
 		t.Errorf("expected multipart/alternative HTML MIME message")
+	}
+}
+
+func TestDispatchAnomalyEmailAndTelegram(t *testing.T) {
+	cfg, _ := sampleReport(t, 10)
+	origSMTP := deliverSMTPFunc
+	t.Cleanup(func() { deliverSMTPFunc = origSMTP })
+
+	var smtpPayloads []string
+	deliverSMTPFunc = func(_ config.EmailConfig, rawMsg []byte) error {
+		smtpPayloads = append(smtpPayloads, string(rawMsg))
+		return nil
+	}
+
+	var mu sync.Mutex
+	var tgPayloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		tgPayloads = append(tgPayloads, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer srv.Close()
+	cfg.Telegram.APIBase = srv.URL
+
+	ratio := 7.5
+	eval := anomaly.Evaluation{
+		ServerName:        "test-node",
+		Interfaces:        []string{"eth0"},
+		ResetTimezoneName: "UTC",
+		ResetTZ:           time.UTC,
+		EvaluatedAt:       time.Date(2026, time.December, 7, 14, 15, 0, 0, time.UTC),
+		BillingMode:       "both",
+		TrafficUnit:       "GiB",
+		UnitDivisor:       gib,
+		Granularity:       "5m",
+		Window:            15 * time.Minute,
+		BaselineHours:     24,
+		BaselineSamples:   20,
+		BaselineMedian:    1.0,
+		EffectiveLimit:    5.0,
+		Triggered:         true,
+		BaselineTriggered: true,
+		Level:             "warning",
+		CurrentWindow: anomaly.WindowSample{
+			StartUTC:  time.Date(2026, time.December, 7, 14, 0, 0, 0, time.UTC),
+			EndUTC:    time.Date(2026, time.December, 7, 14, 15, 0, 0, time.UTC),
+			Elapsed:   15 * time.Minute,
+			BillBytes: 7500 * 1024 * 1024,
+			Billable:  7.5,
+			Ratio:     &ratio,
+			Anomalous: true,
+		},
+	}
+
+	// Alert event -> Telegram must override DisableNotification=true to false
+	alertEvent := anomaly.AlertEvent{
+		Action:        anomaly.ActionAlert,
+		Reason:        "new_anomaly",
+		Evaluation:    eval,
+		IncidentStart: eval.EvaluatedAt,
+		PeakTraffic:   7.5,
+		AlertCount:    1,
+	}
+	if err := DispatchAnomalyNotifications(cfg, alertEvent, []string{"email", "telegram"}); err != nil {
+		t.Fatalf("DispatchAnomalyNotifications alert: %v", err)
+	}
+	if len(smtpPayloads) != 1 || !strings.Contains(smtpPayloads[0], "multipart/alternative") {
+		t.Errorf("expected 1 HTML SMTP payload, got %d", len(smtpPayloads))
+	}
+	if len(tgPayloads) != 2 || tgPayloads[0]["disable_notification"] != false {
+		t.Errorf("expected audible Telegram alert, got %+v", tgPayloads)
+	}
+
+	// Recovery event -> Telegram respects DisableNotification=true
+	tgPayloads = nil
+	recEvent := anomaly.AlertEvent{
+		Action:           anomaly.ActionRecovery,
+		Reason:           "recovery",
+		Evaluation:       eval,
+		IncidentStart:    eval.EvaluatedAt.Add(-30 * time.Minute),
+		IncidentDuration: 30 * time.Minute,
+		PeakTraffic:      7.5,
+		AlertCount:       1,
+	}
+	if err := DispatchAnomalyNotifications(cfg, recEvent, []string{"telegram"}); err != nil {
+		t.Fatalf("DispatchAnomalyNotifications recovery: %v", err)
+	}
+	if len(tgPayloads) != 2 || tgPayloads[0]["disable_notification"] != true {
+		t.Errorf("expected recovery to respect DisableNotification=true, got %+v", tgPayloads)
 	}
 }

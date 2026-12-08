@@ -54,6 +54,20 @@ type InterfaceTraffic struct {
 	TimezonePrecision string // "exact", "hourly_exact", or "daily_approx"
 }
 
+// TimeBucket represents a single fixed-duration traffic bucket (5-minute or 1-hour) anchored in UTC.
+type TimeBucket struct {
+	StartUTC time.Time
+	Duration time.Duration
+	Traffic  TrafficBytes
+}
+
+// InterfaceSeries holds chronologically sorted 5-minute and hourly time-series buckets for one interface.
+type InterfaceSeries struct {
+	Interface  string
+	FiveMinute []TimeBucket
+	Hourly     []TimeBucket
+}
+
 // flexString unmarshals either a JSON string ("2") or JSON number (2) into a string.
 type flexString string
 
@@ -90,9 +104,11 @@ type InterfacePayload struct {
 
 // TrafficPayload represents the `traffic` object of an interface.
 type TrafficPayload struct {
-	Day  []DayEntry  `json:"day"`
-	Days []DayEntry  `json:"days"`
-	Hour []HourEntry `json:"hour"`
+	FiveMinute []HourEntry `json:"fiveminute"`
+	Day        []DayEntry  `json:"day"`
+	Days       []DayEntry  `json:"days"`
+	Hour       []HourEntry `json:"hour"`
+	Hours      []HourEntry `json:"hours"`
 }
 
 // DatePayload represents a vnStat JSON date object.
@@ -237,13 +253,16 @@ func parseDailyRecords(traffic *TrafficPayload, multiplier int64) map[billing.Da
 	return records
 }
 
-func parseHourlyRecords(traffic *TrafficPayload, multiplier int64, vnstatTZ *time.Location) []hourlyRecord {
-	if len(traffic.Hour) == 0 {
+func parseTimeBuckets(raw []HourEntry, multiplier int64, vnstatTZ *time.Location, duration time.Duration) []TimeBucket {
+	if len(raw) == 0 {
 		return nil
 	}
+	if vnstatTZ == nil {
+		vnstatTZ = time.UTC
+	}
 
-	entries := make([]hourlyRecord, 0, len(traffic.Hour))
-	for _, item := range traffic.Hour {
+	byTime := make(map[int64]TimeBucket, len(raw))
+	for _, item := range raw {
 		if item.Date == nil || item.Time == nil {
 			continue
 		}
@@ -260,13 +279,40 @@ func parseHourlyRecords(traffic *TrafficPayload, multiplier int64, vnstatTZ *tim
 			continue
 		}
 		localDT := time.Date(y, time.Month(m), d, hour, minute, 0, 0, vnstatTZ)
+		utcDT := localDT.UTC()
+		key := utcDT.Unix()
 		tb := TrafficBytes{Rx: item.Rx * multiplier, Tx: item.Tx * multiplier}
-		entries = append(entries, hourlyRecord{atUTC: localDT.UTC(), tb: tb})
+		if existing, ok := byTime[key]; ok {
+			existing.Traffic = existing.Traffic.Add(tb)
+			byTime[key] = existing
+		} else {
+			byTime[key] = TimeBucket{StartUTC: utcDT, Duration: duration, Traffic: tb}
+		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].atUTC.Before(entries[j].atUTC)
+	buckets := make([]TimeBucket, 0, len(byTime))
+	for _, b := range byTime {
+		buckets = append(buckets, b)
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		return buckets[i].StartUTC.Before(buckets[j].StartUTC)
 	})
+	return buckets
+}
+
+func parseHourlyRecords(traffic *TrafficPayload, multiplier int64, vnstatTZ *time.Location) []hourlyRecord {
+	rawHours := traffic.Hour
+	if len(rawHours) == 0 {
+		rawHours = traffic.Hours
+	}
+	buckets := parseTimeBuckets(rawHours, multiplier, vnstatTZ, time.Hour)
+	if len(buckets) == 0 {
+		return nil
+	}
+	entries := make([]hourlyRecord, len(buckets))
+	for i, b := range buckets {
+		entries[i] = hourlyRecord{atUTC: b.StartUTC, tb: b.Traffic}
+	}
 	return entries
 }
 
@@ -473,6 +519,42 @@ func AggregateRawInterfaces(
 			return nil, err
 		}
 		results = append(results, res)
+	}
+	return results, nil
+}
+
+// ExtractInterfaceSeries extracts 5-minute and hourly time-series buckets for a single interface.
+func ExtractInterfaceSeries(data Payload, iface string, vnstatTZ *time.Location) (InterfaceSeries, error) {
+	traffic, multiplier, err := extractInterfaceSection(data, iface)
+	if err != nil {
+		return InterfaceSeries{}, err
+	}
+
+	rawHours := traffic.Hour
+	if len(rawHours) == 0 {
+		rawHours = traffic.Hours
+	}
+
+	return InterfaceSeries{
+		Interface:  iface,
+		FiveMinute: parseTimeBuckets(traffic.FiveMinute, multiplier, vnstatTZ, 5*time.Minute),
+		Hourly:     parseTimeBuckets(rawHours, multiplier, vnstatTZ, time.Hour),
+	}, nil
+}
+
+// ExtractRawSeries extracts 5-minute and hourly time-series buckets for multiple interfaces from pre-fetched payloads.
+func ExtractRawSeries(
+	rawByIface map[string]Payload,
+	interfaces []string,
+	vnstatTZ *time.Location,
+) ([]InterfaceSeries, error) {
+	results := make([]InterfaceSeries, 0, len(interfaces))
+	for _, iface := range interfaces {
+		s, err := ExtractInterfaceSeries(rawByIface[iface], iface, vnstatTZ)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, s)
 	}
 	return results, nil
 }
