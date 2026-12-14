@@ -44,10 +44,10 @@ type AlertEvent struct {
 	Evaluation       Evaluation
 	EscalatedFrom    string        // previous level if escalated from warning -> critical
 	LastAlertTraffic *float64      // previous alerted window billable traffic (in TrafficUnit) when escalated
-	IncidentStart    time.Time     // in ResetTZ
+	IncidentStart    time.Time     // in DisplayTZ (ReportTZ / ResetTZ)
 	IncidentDuration time.Duration // populated on recovery or ongoing reminders
 	PeakTraffic      float64       // peak billable traffic during incident (in TrafficUnit)
-	PeakAt           time.Time     // in ResetTZ
+	PeakAt           time.Time     // in DisplayTZ (ReportTZ / ResetTZ)
 	AlertCount       int
 }
 
@@ -65,10 +65,7 @@ func EvaluateTransition(
 		nowUTC = nowUTC.UTC()
 	}
 
-	resetTZ := eval.ResetTZ
-	if resetTZ == nil {
-		resetTZ = time.UTC
-	}
+	resetTZ := eval.DisplayTZ()
 
 	next := prev
 	event := AlertEvent{

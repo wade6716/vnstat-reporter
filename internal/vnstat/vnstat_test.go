@@ -274,3 +274,223 @@ func TestExtractInterfaceSeriesFiveMinuteAndV1Hours(t *testing.T) {
 		t.Errorf("v1 Hourly = %+v", s1.Hourly)
 	}
 }
+
+func TestCrossThreeTimezonesDecoupledCycleAndDaily(t *testing.T) {
+	toronto, err := time.LoadLocation("America/Toronto")
+	if err != nil {
+		t.Fatalf("load America/Toronto: %v", err)
+	}
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	// Build hourly entries in vnstatTZ=UTC from 2026-12-21 16:00 UTC through 2026-12-23 00:00 UTC.
+	// - [Dec 21 16:00, Dec 22 05:00) (13h): Beijing Dec 22 00..12, Toronto Dec 21 11..23 (OLD cycle) -> 1 GiB/h
+	// - [Dec 22 05:00, Dec 22 16:00) (11h): Beijing Dec 22 13..23, Toronto Dec 22 00..10 (NEW cycle) -> 2 GiB/h
+	// - [Dec 22 16:00, Dec 23 00:00) ( 8h): Beijing Dec 23 00..07, Toronto Dec 22 11..18 (NEW cycle) -> 3 GiB/h
+	// -  Dec 23 00:00 (at nowUTC): future/starting hour -> 100 GiB (must be excluded)
+	var hours []HourEntry
+	start := time.Date(2026, time.December, 21, 16, 0, 0, 0, time.UTC)
+	torontoResetUTC := time.Date(2026, time.December, 22, 5, 0, 0, 0, time.UTC)
+	beijingDec23UTC := time.Date(2026, time.December, 22, 16, 0, 0, 0, time.UTC)
+	nowUTC := time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC)
+
+	for ts := start; !ts.After(nowUTC); ts = ts.Add(time.Hour) {
+		y, m, d := ts.Year(), int(ts.Month()), ts.Day()
+		hr := ts.Hour()
+		var rx int64
+		switch {
+		case !ts.Before(nowUTC):
+			rx = 100 * gib
+		case !ts.Before(beijingDec23UTC):
+			rx = 3 * gib
+		case !ts.Before(torontoResetUTC):
+			rx = 2 * gib
+		default:
+			rx = 1 * gib
+		}
+		hours = append(hours, HourEntry{
+			Date: &DatePayload{Year: &y, Month: &m, Day: &d},
+			Time: &TimePayload{Hour: &hr, Minute: intPtr(0)},
+			Rx:   rx,
+			Tx:   0,
+		})
+	}
+
+	payload := Payload{
+		JSONVersion: "2",
+		Interfaces: []InterfacePayload{
+			{
+				Name: "eth0",
+				Traffic: &TrafficPayload{
+					Day: []DayEntry{
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(21)}, Rx: 999 * gib},
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(22)}, Rx: 999 * gib},
+					},
+					Hour: hours,
+				},
+			},
+		},
+	}
+
+	res, err := AggregateInterfaceTrafficWithOptions(payload, "eth0", AggregateOptions{
+		CycleStart:           billing.NewDate(2026, time.December, 22),
+		CycleEnd:             billing.NewDate(2026, time.December, 22),
+		CycleEndExclusiveUTC: nowUTC,
+		ResetTZ:              toronto,
+		ReportDay:            billing.NewDate(2026, time.December, 23),
+		ReportTZ:             shanghai,
+		VnstatTZ:             time.UTC,
+		TrendDays:            7,
+		NowUTC:               nowUTC,
+	})
+	if err != nil {
+		t.Fatalf("AggregateInterfaceTrafficWithOptions: %v", err)
+	}
+	if res.TimezonePrecision != "hourly_exact" {
+		t.Errorf("precision = %q, want hourly_exact", res.TimezonePrecision)
+	}
+	// CycleTotal in America/Toronto: [Dec 22 05:00 UTC, Dec 23 00:00 UTC) = 11*2 + 8*3 = 46 GiB
+	if res.CycleTotal != (TrafficBytes{Rx: 46 * gib}) {
+		t.Errorf("CycleTotal = %+v, want {Rx: %d}", res.CycleTotal, 46*gib)
+	}
+	// Beijing Dec 23: [Dec 22 16:00 UTC, Dec 23 00:00 UTC) = 8*3 = 24 GiB
+	if got := res.ExactSingleDays[billing.NewDate(2026, time.December, 23)]; got != (TrafficBytes{Rx: 24 * gib}) {
+		t.Errorf("ExactSingleDays Dec 23 = %+v, want {Rx: %d}", got, 24*gib)
+	}
+	// Beijing Dec 22: [Dec 21 16:00 UTC, Dec 22 16:00 UTC) = 13*1 + 11*2 = 35 GiB
+	if got := res.ExactSingleDays[billing.NewDate(2026, time.December, 22)]; got != (TrafficBytes{Rx: 35 * gib}) {
+		t.Errorf("ExactSingleDays Dec 22 = %+v, want {Rx: %d}", got, 35*gib)
+	}
+
+	// Yesterday mode intersection with CycleEndExclusiveUTC = Beijing Dec 22 23:59:59 (Dec 22 16:00 UTC)
+	resYest, err := AggregateInterfaceTrafficWithOptions(payload, "eth0", AggregateOptions{
+		CycleStart:           billing.NewDate(2026, time.December, 22),
+		CycleEnd:             billing.NewDate(2026, time.December, 22),
+		CycleEndExclusiveUTC: beijingDec23UTC,
+		ResetTZ:              toronto,
+		ReportDay:            billing.NewDate(2026, time.December, 22),
+		ReportTZ:             shanghai,
+		VnstatTZ:             time.UTC,
+		TrendDays:            7,
+		NowUTC:               nowUTC,
+	})
+	if err != nil {
+		t.Fatalf("AggregateInterfaceTrafficWithOptions yesterday: %v", err)
+	}
+	if resYest.CycleTotal != (TrafficBytes{Rx: 22 * gib}) {
+		t.Errorf("yesterday CycleTotal = %+v, want {Rx: %d}", resYest.CycleTotal, 22*gib)
+	}
+
+	// Empty intersection (yesterday in ReportTZ ended before ResetTZ cycle started) -> 0 bytes
+	resEmpty, err := AggregateInterfaceTrafficWithOptions(payload, "eth0", AggregateOptions{
+		CycleStart:           billing.NewDate(2026, time.December, 22),
+		CycleEnd:             billing.NewDate(2026, time.December, 22),
+		CycleEndExclusiveUTC: start, // Dec 21 16:00 UTC < Dec 22 05:00 UTC
+		ResetTZ:              toronto,
+		ReportDay:            billing.NewDate(2026, time.December, 21),
+		ReportTZ:             shanghai,
+		VnstatTZ:             time.UTC,
+		TrendDays:            7,
+		NowUTC:               nowUTC,
+	})
+	if err != nil {
+		t.Fatalf("AggregateInterfaceTrafficWithOptions empty intersection: %v", err)
+	}
+	if resEmpty.CycleTotal != (TrafficBytes{}) {
+		t.Errorf("empty intersection CycleTotal = %+v, want {0 0}", resEmpty.CycleTotal)
+	}
+}
+
+func TestDailyApproxCoversMoreThanTwoExactSingleDays(t *testing.T) {
+	toronto, err := time.LoadLocation("America/Toronto")
+	if err != nil {
+		t.Fatalf("load America/Toronto: %v", err)
+	}
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	// Hourly entries cover Dec 18 00:00 UTC .. Dec 22 23:00 UTC (5 UTC days).
+	// In Asia/Shanghai, full days covered up to nowUTC (Dec 23 00:00 UTC = Dec 23 08:00 CST)
+	// are Dec 19, Dec 20, Dec 21, Dec 22 (24h each) and Dec 23 (8h partial).
+	// Assign distinct traffic by Beijing calendar day: day * 100 Rx, day * 10 Tx per hour.
+	var hours []HourEntry
+	start := time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC)
+	nowUTC := time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC)
+	for ts := start; ts.Before(nowUTC); ts = ts.Add(time.Hour) {
+		y, m, d := ts.Year(), int(ts.Month()), ts.Day()
+		hr := ts.Hour()
+		cstDay := ts.In(shanghai).Day()
+		hours = append(hours, HourEntry{
+			Date: &DatePayload{Year: &y, Month: &m, Day: &d},
+			Time: &TimePayload{Hour: &hr, Minute: intPtr(0)},
+			Rx:   int64(cstDay * 100),
+			Tx:   int64(cstDay * 10),
+		})
+	}
+
+	// Include older Dec 01 daily record so cycle falls back to daily_approx.
+	// Also use distinct decoy values in DailyRecords to verify ExactSingleDays uses hourly data.
+	payload := Payload{
+		JSONVersion: "2",
+		Interfaces: []InterfacePayload{
+			{
+				Name: "eth0",
+				Traffic: &TrafficPayload{
+					Day: []DayEntry{
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(1)}, Rx: 5000, Tx: 500},
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(19)}, Rx: 1, Tx: 1},
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(20)}, Rx: 1, Tx: 1},
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(21)}, Rx: 1, Tx: 1},
+						{Date: &DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(22)}, Rx: 1, Tx: 1},
+					},
+					Hour: hours,
+				},
+			},
+		},
+	}
+
+	res, err := AggregateInterfaceTrafficWithOptions(payload, "eth0", AggregateOptions{
+		CycleStart:           billing.NewDate(2026, time.November, 22),
+		CycleEnd:             billing.NewDate(2026, time.December, 21),
+		CycleEndExclusiveUTC: nowUTC,
+		ResetTZ:              toronto,
+		ReportDay:            billing.NewDate(2026, time.December, 23),
+		ReportTZ:             shanghai,
+		VnstatTZ:             time.UTC,
+		TrendDays:            7,
+		NowUTC:               nowUTC,
+	})
+	if err != nil {
+		t.Fatalf("AggregateInterfaceTrafficWithOptions: %v", err)
+	}
+	if res.TimezonePrecision != "daily_approx" {
+		t.Errorf("precision = %q, want daily_approx", res.TimezonePrecision)
+	}
+
+	// Dec 18 CST started at Dec 17 16:00 UTC before hourly history, so it must NOT be marked exact.
+	if _, ok := res.ExactSingleDays[billing.NewDate(2026, time.December, 18)]; ok {
+		t.Errorf("Dec 18 CST is incomplete and must not appear in ExactSingleDays")
+	}
+
+	wantExact := map[billing.Date]TrafficBytes{
+		billing.NewDate(2026, time.December, 19): {Rx: 24 * 19 * 100, Tx: 24 * 19 * 10},
+		billing.NewDate(2026, time.December, 20): {Rx: 24 * 20 * 100, Tx: 24 * 20 * 10},
+		billing.NewDate(2026, time.December, 21): {Rx: 24 * 21 * 100, Tx: 24 * 21 * 10},
+		billing.NewDate(2026, time.December, 22): {Rx: 24 * 22 * 100, Tx: 24 * 22 * 10},
+		billing.NewDate(2026, time.December, 23): {Rx: 8 * 23 * 100, Tx: 8 * 23 * 10},
+	}
+	for d, want := range wantExact {
+		got, ok := res.ExactSingleDays[d]
+		if !ok {
+			t.Errorf("expected %s in ExactSingleDays (covered >2 days ago)", d)
+			continue
+		}
+		if got != want {
+			t.Errorf("ExactSingleDays[%s] = %+v, want %+v", d, got, want)
+		}
+	}
+}

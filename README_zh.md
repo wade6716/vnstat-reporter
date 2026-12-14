@@ -13,8 +13,8 @@
 
 ## 核心特性
 
-- **指定重置日期与重置时区**：支持任意 IANA 时区（`RESET_TIMEZONE`，如 `Asia/Shanghai`、`America/Los_Angeles`、`UTC`）和重置日（`1–31`）。当重置日为 `29/30/31` 时，遇到 2 月或小月自动钳位到当月最后一天，相邻计费周期无缝衔接、不重不漏。
-- **跨时区小时级精度**：当 `RESET_TIMEZONE` 与服务器系统时区不一致时，自动利用 `vnStat` 小时级数据按目标时区精确切分当日及重置日边界；超出小时保留范围的历史周期安全回退至日记录且不重复统计。
+- **账单周期与日报展示时区解耦**：支持任意 IANA 时区配置运营商账单重置边界（`RESET_TIMEZONE`，如 `America/Toronto`、`Asia/Shanghai`、`UTC`）和重置日（`1–31`），并可通过可选的 `REPORT_TIMEZONE`（留空则继承 `RESET_TIMEZONE`）独立指定每日切日、近期每日明细、`--daemon` 定时推送及异常窗口展示的本地时区。重置日为 `29/30/31` 时遇 2 月或小月自动钳位至月末，相邻周期无缝衔接。
+- **跨时区小时级精度**：当 `RESET_TIMEZONE` 或 `REPORT_TIMEZONE` 与服务器系统时区不一致时，自动利用 `vnStat` 小时级数据精确切分重置日与每日自然日边界；超出小时保留范围的历史周期安全回退至日记录且不重复统计。
 - **重置日自动结单**：支持 `today` 和 `yesterday`（T-1）两种统计口径。在 `today` 模式下，重置日当天会自动附带**上一计费周期的最终结单汇总**，不再漏看上月总用量。
 - **配额管理、计费规则与预测**：
   - 适配主流 VPS 计费口径：`both`（双向累计 `RX + TX`）、`max`（单向取大 `max(RX, TX)`）、`tx`（仅出站）、`rx`（仅入站）。
@@ -27,7 +27,7 @@
 - **多渠道推送**：
   - **邮件（SMTP）**：自动适配 SSL（`465`）与 STARTTLS（`587`），提供带进度条和近 7 日明细表的响应式 HTML 邮件（同时附带纯文本兜底），支持多收件人、超时控制与失败重试。
   - **Telegram Bot**：专为移动端优化的 HTML 排版消息，支持多聊天对象、超级群组话题（`message_thread_id`）、自定义反代 API 地址与 HTTP/HTTPS 代理、超长消息自动分段，并在异常日志中自动脱敏 Token。
-- **Docker Compose 与内置时区调度器**：内置 `--daemon` 常驻调度模式（`SCHEDULE_TIME` 按 `RESET_TIMEZONE` 精确触发，自动兼容夏令时），无需在宿主机配置 cron；同时支持「挂载宿主机 vnStat 数据库」和「容器自包含 vnstatd」两种模式。
+- **Docker Compose 与内置时区调度器**：内置 `--daemon` 常驻调度模式（`SCHEDULE_TIME` 按 `REPORT_TIMEZONE` 计算，未配置时默认继承 `RESET_TIMEZONE`，自动兼容夏令时），无需在宿主机配置 cron；同时支持「挂载宿主机 vnStat 数据库」和「容器自包含 vnstatd」两种模式。
 - **多网卡与多机管理**：支持同时监控多张网卡（如 `eth0,wg0`）并展示分项明细，通过 `SERVER_NAME` 区分不同服务器。
 
 ---
@@ -43,7 +43,7 @@ git clone https://github.com/wade6716/vnstat-reporter.git
 cd vnstat-reporter
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env，配置 RESET_DAY、RESET_TIMEZONE、月配额以及邮件 / Telegram 凭证
+# 编辑 .env，配置 RESET_DAY、RESET_TIMEZONE、可选 REPORT_TIMEZONE、月配额以及邮件 / Telegram 凭证
 ```
 
 本地预览（不实际推送）：
@@ -60,7 +60,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-> **跨时区高精度提示**：`vnStat` 默认保留最近 48 小时的小时级数据（`HourlyHours 48`），已足够保证跨时区下「当日 / 昨日 / 重置日」的小时级精度。如果宿主机系统时区与 `RESET_TIMEZONE` 不同，且希望**整个计费周期（30 天）**都达到小时级精度，可在 `/etc/vnstat.conf` 中设置 `HourlyHours 800` 并重启 `vnstatd`。
+> **跨时区高精度提示**：`vnStat` 2.x 默认保留最近 4 天的小时级数据（`HourlyDays 4`），已足够保证跨时区下「当日 / 昨日 / 近期每日明细 / 重置日」的小时级精度。如果宿主机系统时区与 `RESET_TIMEZONE` 不同，且希望**整个计费周期（30 天）**都达到小时级精度，可在 `/etc/vnstat.conf` 中设置 `HourlyDays 35` 并重启 `vnstatd`。
 
 ### 方式二：全容器化独立模式（宿主机无需安装 `vnStat`）
 
@@ -142,11 +142,12 @@ cp .env.example .env && chmod 600 .env
 | `TRAFFIC_INTERFACE` | `eth0` | 监控网卡名，多个用英文逗号分隔（如 `eth0,wg0`） |
 | `VNSTAT_BIN` | `vnstat` | `vnstat` 可执行文件路径 |
 | `RESET_DAY` | `1` | 每月流量重置日（`1–31`，小月/2月自动钳位至月末） |
-| `RESET_TIMEZONE` | `UTC` | 重置、日报与定时调度使用的 IANA 时区（如 `Asia/Shanghai`、`America/Los_Angeles`） |
+| `RESET_TIMEZONE` | `UTC` | 运营商账单重置日与月计费周期边界使用的 IANA 时区（如 `America/Toronto`、`Asia/Shanghai`） |
+| `REPORT_TIMEZONE` | 继承 `RESET_TIMEZONE` | 可选，每日切日、近期每日明细、`SCHEDULE_TIME` 与异常告警展示所用的 IANA 时区（留空继承 `RESET_TIMEZONE`） |
 | `VNSTAT_TIMEZONE` | 服务器本地时区 | 可选，显式指定解析 `vnstat` 时间戳所用的时区 |
-| `REPORT_MODE` | `today` | `today`（统计至当日，适合 23:55 触发）或 `yesterday`（统计至昨日 T-1，适合次日 00:10~09:00 触发） |
-| `SEND_PREV_CYCLE_ON_RESET` | `true` | `REPORT_MODE=today` 时，重置日当天自动附带上一周期最终结单 |
-| `SCHEDULE_TIME` | `00:10` | `--daemon` / Docker 每日触发时间（`HH:MM`，按 `RESET_TIMEZONE` 计算，支持逗号分隔多个时间点） |
+| `REPORT_MODE` | `today` | `today`（按 `REPORT_TIMEZONE` 统计至当日，适合 23:55 触发）或 `yesterday`（统计至昨日 T-1，适合次日 00:10~09:00 触发） |
+| `SEND_PREV_CYCLE_ON_RESET` | `true` | `REPORT_MODE=today` 时，重置日（按 `RESET_TIMEZONE`）当天自动附带上一周期最终结单 |
+| `SCHEDULE_TIME` | `00:10` | `--daemon` / Docker 每日触发时间（`HH:MM`，按 `REPORT_TIMEZONE` 计算，未设时继承 `RESET_TIMEZONE`，支持逗号分隔） |
 | `RUN_ON_START` | `false` | `--daemon` / 容器启动时立即发送一次日报 |
 | `START_VNSTATD` | `false` | 仅 Docker：是否在容器内启动自带的 `vnstatd` |
 | `MONTHLY_LIMIT` | `0` | 月流量配额，单位同 `TRAFFIC_UNIT`（`0` 表示不限制） |

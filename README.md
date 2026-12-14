@@ -13,8 +13,8 @@ A lightweight, **timezone-aware** server network traffic daily report and billin
 
 ## Features
 
-- **Timezone-Aware Billing Cycle Reset**: Configure any IANA timezone (`RESET_TIMEZONE`, e.g. `Asia/Shanghai`, `America/Los_Angeles`, `UTC`) and reset day (`1–31`). Month-end reset days (29/30/31) are automatically clamped for shorter months (such as February) with zero gaps or overlaps.
-- **Cross-Timezone Hourly Precision**: When `RESET_TIMEZONE` differs from your server's OS timezone, vnStat Reporter automatically uses `vnStat` hourly buckets when covered for exact reset boundaries, and safely falls back to daily buckets without double counting.
+- **Timezone-Aware Billing Cycle & Local Daily Reporting**: Configure any IANA timezone (`RESET_TIMEZONE`, e.g. `America/Toronto`, `Asia/Shanghai`, `UTC`) and reset day (`1–31`) for your provider's billing cycle, plus an optional `REPORT_TIMEZONE` (defaults to `RESET_TIMEZONE`) for daily cutoffs, recent daily breakdown, `--daemon` schedule, and anomaly window display. Month-end reset days (29/30/31) are automatically clamped for shorter months (such as February) with zero gaps or overlaps.
+- **Cross-Timezone Hourly Precision**: When `RESET_TIMEZONE` or `REPORT_TIMEZONE` differs from your server's OS timezone, vnStat Reporter automatically uses `vnStat` hourly buckets when covered for exact reset and daily boundaries, and safely falls back to daily buckets without double counting.
 - **Reset-Day Closing Summary**: Supports both `today` and `yesterday` (`T-1`) cutoff modes. In `today` mode, reset day reports automatically attach the **previous cycle's final closing summary** so you never miss the monthly total.
 - **Quota, Billing Modes & Forecasting**:
   - Supports all common VPS billing models: `both` (`RX + TX`), `max` (`max(RX, TX)`), `tx` (outbound only), `rx` (inbound only).
@@ -27,7 +27,7 @@ A lightweight, **timezone-aware** server network traffic daily report and billin
 - **Multi-Channel Notifications**:
   - **Email (SMTP)**: Auto SSL (`465`) / STARTTLS (`587`), responsive HTML email with progress bars & 7-day breakdown table (with plain-text fallback), multi-recipient support, timeout & retry.
   - **Telegram Bot**: Clean mobile-friendly HTML messages, multi-chat support, supergroup forum topic (`message_thread_id`), custom API base URL & HTTP/HTTPS proxy support, automatic message splitting, and token redaction in logs.
-- **Docker Compose & Built-In Scheduler**: Run continuously with `--daemon` (`SCHEDULE_TIME` evaluated directly in `RESET_TIMEZONE`, DST-safe) — no host cron required! Supports both read-only host `vnStat` DB mounting and self-contained Docker mode.
+- **Docker Compose & Built-In Scheduler**: Run continuously with `--daemon` (`SCHEDULE_TIME` evaluated directly in `REPORT_TIMEZONE`, defaulting to `RESET_TIMEZONE`, DST-safe) — no host cron required! Supports both read-only host `vnStat` DB mounting and self-contained Docker mode.
 - **Multi-Interface & Multi-Server**: Monitor multiple interfaces (`eth0,wg0`) and tag each host with `SERVER_NAME`.
 
 ---
@@ -43,7 +43,7 @@ git clone https://github.com/wade6716/vnstat-reporter.git
 cd vnstat-reporter
 cp .env.example .env
 chmod 600 .env
-# Edit .env with your RESET_DAY, RESET_TIMEZONE, quota, and Email/Telegram credentials
+# Edit .env with your RESET_DAY, RESET_TIMEZONE, optional REPORT_TIMEZONE, quota, and Email/Telegram credentials
 ```
 
 Preview without sending any messages:
@@ -60,7 +60,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-> **Cross-Timezone Accuracy Tip**: By default, `vnStat` keeps 48 hours of hourly history (`HourlyHours 48`), which already guarantees exact single-day and reset-day calculations across timezones. If your server OS timezone differs from `RESET_TIMEZONE` and you want **full-month** hourly precision, set `HourlyHours 800` in `/etc/vnstat.conf` and restart `vnstatd`.
+> **Cross-Timezone Accuracy Tip**: By default, `vnStat` 2.x keeps 4 days of hourly history (`HourlyDays 4`), which already guarantees exact single-day, recent-day, and reset-day calculations across timezones. If your server OS timezone differs from `RESET_TIMEZONE` and you want **full-month** hourly precision, set `HourlyDays 35` in `/etc/vnstat.conf` and restart `vnstatd`.
 
 ### Mode B: Standalone Docker Mode (No Host `vnStat` Required)
 
@@ -142,11 +142,12 @@ All configuration is loaded from `.env` (or environment variables). Never commit
 | `TRAFFIC_INTERFACE` | `eth0` | Interface(s) to monitor, comma-separated (e.g. `eth0,wg0`) |
 | `VNSTAT_BIN` | `vnstat` | Path to the `vnstat` executable |
 | `RESET_DAY` | `1` | Monthly reset day (`1–31`, auto-clamped for shorter months) |
-| `RESET_TIMEZONE` | `UTC` | IANA timezone for billing cycle, reset & daemon schedule (e.g. `Asia/Shanghai`, `America/Los_Angeles`) |
+| `RESET_TIMEZONE` | `UTC` | IANA timezone for billing cycle boundaries and monthly reset day (e.g. `America/Toronto`, `Asia/Shanghai`) |
+| `REPORT_TIMEZONE` | `RESET_TIMEZONE` | Optional IANA timezone for daily cutoffs, recent daily breakdown, `SCHEDULE_TIME`, and anomaly display (inherits `RESET_TIMEZONE` when empty) |
 | `VNSTAT_TIMEZONE` | System local TZ | Override timezone used to interpret `vnstat` naive timestamps |
-| `REPORT_MODE` | `today` | `today` (report up to today; ideal for 23:55 schedule) or `yesterday` (`T-1`; ideal for 00:10~09:00 schedule) |
-| `SEND_PREV_CYCLE_ON_RESET` | `true` | Attach previous cycle closing summary on reset day when `REPORT_MODE=today` |
-| `SCHEDULE_TIME` | `00:10` | Daily trigger time(s) in `HH:MM` (in `RESET_TIMEZONE`, comma-separated) for `--daemon` / Docker |
+| `REPORT_MODE` | `today` | `today` (report up to today in `REPORT_TIMEZONE`; ideal for 23:55 schedule) or `yesterday` (`T-1`; ideal for 00:10~09:00 schedule) |
+| `SEND_PREV_CYCLE_ON_RESET` | `true` | Attach previous cycle closing summary on reset day (in `RESET_TIMEZONE`) when `REPORT_MODE=today` |
+| `SCHEDULE_TIME` | `00:10` | Daily trigger time(s) in `HH:MM` (in `REPORT_TIMEZONE`, falling back to `RESET_TIMEZONE`, comma-separated) for `--daemon` / Docker |
 | `RUN_ON_START` | `false` | Execute one report immediately when `--daemon` starts |
 | `START_VNSTATD` | `false` | Docker only: start bundled `vnstatd` inside the container |
 | `MONTHLY_LIMIT` | `0` | Monthly traffic quota in `TRAFFIC_UNIT` (`0` = unlimited) |

@@ -209,3 +209,84 @@ func TestAnomalyFormattersBilingualAndEscaping(t *testing.T) {
 		}
 	}
 }
+
+func TestDualTimezoneFormattingAndHourlyDaysNote(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	cycle, err := billing.GetBillingCycle(billing.NewDate(2026, time.December, 22), 22)
+	if err != nil {
+		t.Fatalf("GetBillingCycle: %v", err)
+	}
+	reportDay := billing.NewDate(2026, time.December, 23)
+	dod := 25.0
+
+	dualReport := analytics.TrafficReport{
+		ServerName:         "ca-vps-01",
+		Interfaces:         []string{"eth0"},
+		Cycle:              cycle,
+		ResetTimezoneName:  "America/Toronto",
+		ReportTimezoneName: "Asia/Shanghai",
+		ReportDay:          reportDay,
+		GeneratedAt:        time.Date(2026, time.December, 23, 8, 0, 0, 0, shanghai),
+		ReportMode:         "today",
+		BillingMode:        "both",
+		TrafficUnit:        "GiB",
+		UnitDivisor:        gib,
+		CycleRx:            60,
+		CycleTx:            40,
+		CycleTotal:         100,
+		CycleBillable:      100,
+		ReportDayRx:        30,
+		ReportDayTx:        18,
+		ReportDayBillable:  48,
+		DayOverDayPct:      &dod,
+		DailyAvg:           100,
+		StatusLevel:        "ok",
+		TimezonePrecision:  "daily_approx",
+		RecentDays: []analytics.DailySummary{
+			{Day: reportDay, Rx: 30, Tx: 18, Billable: 48},
+			{Day: billing.NewDate(2026, time.December, 22), Rx: 20, Tx: 18.4, Billable: 38.4},
+		},
+	}
+
+	for _, lang := range []string{"zh", "en"} {
+		subj := FormatSubject(dualReport, lang)
+		plain := FormatPlainText(dualReport, lang)
+		htmlOut := FormatHTMLEmail(dualReport, lang)
+		tgOut := FormatTelegramHTML(dualReport, lang)
+
+		if !strings.Contains(subj, "2026-12-23") {
+			t.Errorf("subject(%s) expected ReportDay 2026-12-23, got %q", lang, subj)
+		}
+		for name, out := range map[string]string{"plain": plain, "html": htmlOut, "telegram": tgOut} {
+			if !strings.Contains(out, "2026-12-23") {
+				t.Errorf("%s(%s) missing ReportDay 2026-12-23:\n%s", name, lang, out)
+			}
+			if !strings.Contains(out, "America/Toronto") || !strings.Contains(out, "Asia/Shanghai") {
+				t.Errorf("%s(%s) missing dual timezone names:\n%s", name, lang, out)
+			}
+			if !strings.Contains(out, "HourlyDays 35") || strings.Contains(out, "HourlyHours") {
+				t.Errorf("%s(%s) must use 'HourlyDays 35' and never 'HourlyHours':\n%s", name, lang, out)
+			}
+		}
+		if lang == "zh" && (!strings.Contains(plain, "重置时区: America/Toronto") || !strings.Contains(plain, "统计时区: Asia/Shanghai")) {
+			t.Errorf("plain(zh) missing dual timezone labels:\n%s", plain)
+		}
+		if lang == "en" && (!strings.Contains(plain, "Reset Timezone: America/Toronto") || !strings.Contains(plain, "Report Timezone: Asia/Shanghai")) {
+			t.Errorf("plain(en) missing dual timezone labels:\n%s", plain)
+		}
+	}
+
+	// Single-timezone mode must keep single timezone line without Report Timezone row.
+	singleReport := dualReport
+	singleReport.ReportTimezoneName = "America/Toronto"
+	if plainSingle := FormatPlainText(singleReport, "zh"); strings.Contains(plainSingle, "统计时区") {
+		t.Errorf("single-TZ plain output should not render 统计时区:\n%s", plainSingle)
+	}
+	if htmlSingle := FormatHTMLEmail(singleReport, "en"); strings.Contains(htmlSingle, "Report Timezone") {
+		t.Errorf("single-TZ HTML output should not render Report Timezone:\n%s", htmlSingle)
+	}
+}

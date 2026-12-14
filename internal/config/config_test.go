@@ -34,7 +34,7 @@ TELEGRAM_API_BASE=https://tg-proxy.example.com/
 
 	// Ensure clean env keys that might leak across tests
 	for _, k := range []string{
-		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "TIMEZONE",
+		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE", "TIMEZONE",
 		"VNSTAT_TIMEZONE", "REPORT_MODE", "MONTHLY_LIMIT", "MONTHLY_LIMIT_GIB",
 		"BILLING_MODE", "TRAFFIC_UNIT", "ALERT_THRESHOLDS", "SCHEDULE_TIME",
 		"NOTIFY_CHANNELS", "SMTP_SERVER", "SMTP_USER", "SMTP_PASS", "RECEIVER_EMAIL",
@@ -57,6 +57,9 @@ TELEGRAM_API_BASE=https://tg-proxy.example.com/
 	}
 	if cfg.ResetTimezoneName != "Asia/Shanghai" {
 		t.Errorf("ResetTimezoneName = %q, want Asia/Shanghai", cfg.ResetTimezoneName)
+	}
+	if cfg.ReportTimezoneName != "Asia/Shanghai" || cfg.HasSeparateReportTimezone() {
+		t.Errorf("ReportTimezoneName = %q, HasSeparate = %v, want Asia/Shanghai / false", cfg.ReportTimezoneName, cfg.HasSeparateReportTimezone())
 	}
 	if cfg.MonthlyLimit != 500 {
 		t.Errorf("MonthlyLimit = %g, want 500", cfg.MonthlyLimit)
@@ -88,6 +91,7 @@ func TestInvalidConfigsReturnConfigError(t *testing.T) {
 	}{
 		{"invalid reset day", "RESET_DAY=32\n"},
 		{"invalid timezone", "RESET_TIMEZONE=Invalid/Zone\n"},
+		{"invalid report timezone", "REPORT_TIMEZONE=Invalid/Zone\n"},
 		{"invalid billing mode", "BILLING_MODE=invalid\n"},
 		{"invalid schedule time", "SCHEDULE_TIME=25:00\n"},
 		{"empty interfaces", "TRAFFIC_INTERFACE=\n"},
@@ -100,7 +104,7 @@ func TestInvalidConfigsReturnConfigError(t *testing.T) {
 			if err := os.WriteFile(envPath, []byte(tc.env), 0o600); err != nil {
 				t.Fatalf("write env: %v", err)
 			}
-			for _, k := range []string{"RESET_DAY", "RESET_TIMEZONE", "BILLING_MODE", "SCHEDULE_TIME", "TRAFFIC_INTERFACE"} {
+			for _, k := range []string{"RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE", "TIMEZONE", "BILLING_MODE", "SCHEDULE_TIME", "TRAFFIC_INTERFACE"} {
 				t.Setenv(k, "")
 				os.Unsetenv(k)
 			}
@@ -110,6 +114,68 @@ func TestInvalidConfigsReturnConfigError(t *testing.T) {
 				t.Errorf("expected *ConfigError, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestReportTimezoneDefaultsCustomAndInvalid(t *testing.T) {
+	clearEnv := func() {
+		for _, k := range []string{"RESET_TIMEZONE", "REPORT_TIMEZONE", "TIMEZONE"} {
+			t.Setenv(k, "")
+			os.Unsetenv(k)
+		}
+	}
+
+	// Default fallback to RESET_TIMEZONE when REPORT_TIMEZONE is omitted/blank
+	clearEnv()
+	tmpDir := t.TempDir()
+	fallbackEnv := filepath.Join(tmpDir, "fallback.env")
+	if err := os.WriteFile(fallbackEnv, []byte("RESET_TIMEZONE=America/Toronto\nREPORT_TIMEZONE=  \n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgFallback, err := Load(fallbackEnv, false)
+	if err != nil {
+		t.Fatalf("Load fallback: %v", err)
+	}
+	if cfgFallback.ResetTimezoneName != "America/Toronto" || cfgFallback.ReportTimezoneName != "America/Toronto" {
+		t.Errorf("got reset=%q report=%q, want both America/Toronto", cfgFallback.ResetTimezoneName, cfgFallback.ReportTimezoneName)
+	}
+	if cfgFallback.ReportTZ != cfgFallback.ResetTZ {
+		t.Errorf("expected ReportTZ to reuse ResetTZ when REPORT_TIMEZONE is blank")
+	}
+	if cfgFallback.HasSeparateReportTimezone() {
+		t.Errorf("HasSeparateReportTimezone() = true, want false")
+	}
+
+	// Explicit REPORT_TIMEZONE decoupled from RESET_TIMEZONE
+	clearEnv()
+	customEnv := filepath.Join(tmpDir, "custom.env")
+	if err := os.WriteFile(customEnv, []byte("RESET_TIMEZONE=America/Toronto\nREPORT_TIMEZONE=Asia/Shanghai\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgCustom, err := Load(customEnv, false)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if cfgCustom.ResetTimezoneName != "America/Toronto" || cfgCustom.ReportTimezoneName != "Asia/Shanghai" {
+		t.Errorf("got reset=%q report=%q", cfgCustom.ResetTimezoneName, cfgCustom.ReportTimezoneName)
+	}
+	if cfgCustom.ResetTZ.String() != "America/Toronto" || cfgCustom.ReportTZ.String() != "Asia/Shanghai" {
+		t.Errorf("got locations reset=%s report=%s", cfgCustom.ResetTZ, cfgCustom.ReportTZ)
+	}
+	if !cfgCustom.HasSeparateReportTimezone() {
+		t.Errorf("HasSeparateReportTimezone() = false, want true")
+	}
+
+	// Invalid REPORT_TIMEZONE returns *ConfigError
+	clearEnv()
+	badEnv := filepath.Join(tmpDir, "bad.env")
+	if err := os.WriteFile(badEnv, []byte("RESET_TIMEZONE=America/Toronto\nREPORT_TIMEZONE=Mars/Olympus\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	_, err = Load(badEnv, false)
+	var cfgErr *ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Errorf("expected *ConfigError for invalid REPORT_TIMEZONE, got: %v", err)
 	}
 }
 

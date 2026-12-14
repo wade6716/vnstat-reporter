@@ -106,6 +106,8 @@ type Config struct {
 	ResetDay             int
 	ResetTimezoneName    string
 	ResetTZ              *time.Location
+	ReportTimezoneName   string
+	ReportTZ             *time.Location
 	VnstatTZ             *time.Location
 	ReportMode           string
 	SendPrevCycleOnReset bool
@@ -130,6 +132,38 @@ type Config struct {
 	RunOnStart     bool
 	Anomaly        AnomalyConfig
 	ExtraEnvSource string
+}
+
+// EffectiveReportTZ returns ReportTZ if configured, falling back to ResetTZ or time.UTC.
+func (c Config) EffectiveReportTZ() *time.Location {
+	if c.ReportTZ != nil {
+		return c.ReportTZ
+	}
+	if c.ResetTZ != nil {
+		return c.ResetTZ
+	}
+	return time.UTC
+}
+
+// EffectiveReportTimezoneName returns ReportTimezoneName if set, otherwise ResetTimezoneName.
+func (c Config) EffectiveReportTimezoneName() string {
+	if c.ReportTimezoneName != "" {
+		return c.ReportTimezoneName
+	}
+	return c.ResetTimezoneName
+}
+
+// HasSeparateReportTimezone reports whether REPORT_TIMEZONE differs from RESET_TIMEZONE.
+func (c Config) HasSeparateReportTimezone() bool {
+	reportName := c.EffectiveReportTimezoneName()
+	if reportName != "" && c.ResetTimezoneName != "" {
+		return reportName != c.ResetTimezoneName
+	}
+	resetTZ := c.ResetTZ
+	if resetTZ == nil {
+		resetTZ = time.UTC
+	}
+	return c.EffectiveReportTZ().String() != resetTZ.String()
 }
 
 // UnitDivisor returns 1024^3 for GiB or 1000^3 for GB.
@@ -525,6 +559,17 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 		return Config{}, err
 	}
 
+	reportTZName := strings.TrimSpace(os.Getenv("REPORT_TIMEZONE"))
+	reportTZ := resetTZ
+	if reportTZName == "" {
+		reportTZName = resetTZName
+	} else {
+		reportTZ, err = loadLocation(reportTZName, "REPORT_TIMEZONE")
+		if err != nil {
+			return Config{}, err
+		}
+	}
+
 	vnstatTZName := strings.TrimSpace(os.Getenv("VNSTAT_TIMEZONE"))
 	vnstatTZ := time.Local
 	if vnstatTZName != "" {
@@ -737,6 +782,8 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 		ResetDay:             resetDay,
 		ResetTimezoneName:    resetTZName,
 		ResetTZ:              resetTZ,
+		ReportTimezoneName:   reportTZName,
+		ReportTZ:             reportTZ,
 		VnstatTZ:             vnstatTZ,
 		ReportMode:           reportMode,
 		SendPrevCycleOnReset: sendPrevCycleOnReset,

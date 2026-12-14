@@ -84,8 +84,8 @@ func TestCLIDryRunFormats(t *testing.T) {
 	}
 
 	for _, k := range []string{
-		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE",
-		"VNSTAT_TIMEZONE", "MONTHLY_LIMIT", "REPORT_LANG", "REPORT_MODE",
+		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE",
+		"VNSTAT_TIMEZONE", "MONTHLY_LIMIT", "REPORT_LANG", "REPORT_MODE", "TREND_DAYS", "SEND_PREV_CYCLE_ON_RESET",
 	} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
@@ -178,7 +178,7 @@ func TestCLICheckAnomalyDryRunNormalAndSurge(t *testing.T) {
 	}
 
 	for _, k := range []string{
-		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "VNSTAT_TIMEZONE",
+		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE", "VNSTAT_TIMEZONE",
 		"MONTHLY_LIMIT", "ANOMALY_WINDOW", "ANOMALY_MULTIPLIER", "ANOMALY_MIN_TRAFFIC",
 		"ANOMALY_STATE_FILE", "REPORT_LANG",
 	} {
@@ -222,6 +222,179 @@ func TestCLICheckAnomalyDryRunNormalAndSurge(t *testing.T) {
 		out := stdout.String()
 		if !strings.Contains(out, "anomaly-box") || !strings.Contains(out, "9.00 GiB") {
 			t.Errorf("format=%s surge output missing expected data:\n%s", fmtName, out)
+		}
+	}
+}
+
+func TestCLIDecoupledResetAndReportTimezoneBoundary(t *testing.T) {
+	origFetch := fetchRawInterfacesFunc
+	origNow := nowUTCFunc
+	t.Cleanup(func() {
+		fetchRawInterfacesFunc = origFetch
+		nowUTCFunc = origNow
+	})
+
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	// Hourly entries in UTC from 2026-12-18 00:00 UTC to 2026-12-23 07:00 UTC:
+	// - Beijing 12-19 (Dec 18 16:00..Dec 19 15:00): 1 GiB/h -> 24.00 GiB
+	// - Beijing 12-20 (Dec 19 16:00..Dec 20 15:00): 2 GiB/h -> 48.00 GiB
+	// - Beijing 12-21 (Dec 20 16:00..Dec 21 15:00): 3 GiB/h -> 72.00 GiB
+	// - Beijing 12-22:
+	//     Dec 21 16:00..23:00 (8h, before Dec 22 00:00 UTC): 4 GiB/h -> 32.00 GiB
+	//     Dec 22 00:00..04:00 (5h, old Toronto cycle):      4 GiB/h -> 20.00 GiB
+	//     Dec 22 05:00..15:00 (11h, new Toronto cycle):     5 GiB/h -> 55.00 GiB  (Full Beijing 12-22 = 107.00 GiB)
+	// - Beijing 12-23 (Dec 22 16:00..23:00, 8h before Dec 23 00:00 UTC): 6 GiB/h -> 48.00 GiB
+	// - Dec 23 00:00..07:00: 100 GiB/h (future relative to test nowUTC)
+	torontoResetUTC := time.Date(2026, time.December, 22, 5, 0, 0, 0, time.UTC)
+	var hours []vnstat.HourEntry
+	hStart := time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC)
+	hEnd := time.Date(2026, time.December, 23, 8, 0, 0, 0, time.UTC)
+	for ts := hStart; ts.Before(hEnd); ts = ts.Add(time.Hour) {
+		y, m, d := ts.Year(), int(ts.Month()), ts.Day()
+		hr := ts.Hour()
+		cst := ts.In(shanghai)
+		var rx int64
+		switch {
+		case !ts.Before(time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC)):
+			rx = 100 * gib
+		case cst.Day() == 23:
+			rx = 6 * gib
+		case cst.Day() == 22 && !ts.Before(torontoResetUTC):
+			rx = 5 * gib
+		case cst.Day() == 22:
+			rx = 4 * gib
+		case cst.Day() == 21:
+			rx = 3 * gib
+		case cst.Day() == 20:
+			rx = 2 * gib
+		default:
+			rx = 1 * gib
+		}
+		hours = append(hours, vnstat.HourEntry{
+			Date: &vnstat.DatePayload{Year: &y, Month: &m, Day: &d},
+			Time: &vnstat.TimePayload{Hour: &hr, Minute: intPtr(0)},
+			Rx:   rx,
+		})
+	}
+
+	// Daily records sum for 2026-11-22 ~ 2026-12-21 = 10 + 20 + 24 + 24 + 24 = 102.00 GiB (daily_approx).
+	// Dec 22 UTC daily decoy (48 GiB) must NOT enter previous cycle 11-22 ~ 12-21.
+	fetchRawInterfacesFunc = func(_ string, _ []string) (map[string]vnstat.Payload, error) {
+		return map[string]vnstat.Payload{
+			"eth0": {
+				JSONVersion: "2",
+				Interfaces: []vnstat.InterfacePayload{
+					{
+						Name: "eth0",
+						Traffic: &vnstat.TrafficPayload{
+							Day: []vnstat.DayEntry{
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(11), Day: intPtr(22)}, Rx: 10 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(10)}, Rx: 20 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(19)}, Rx: 24 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(20)}, Rx: 24 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(21)}, Rx: 24 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(22)}, Rx: 48 * gib},
+							},
+							Hour: hours,
+						},
+					},
+				},
+			},
+		}, nil
+	}
+
+	tmpDir := t.TempDir()
+	envFile := filepath.Join(tmpDir, ".env")
+	content := strings.Join([]string{
+		"SERVER_NAME=ca-node",
+		"TRAFFIC_INTERFACE=eth0",
+		"RESET_DAY=22",
+		"RESET_TIMEZONE=America/Toronto",
+		"REPORT_TIMEZONE=Asia/Shanghai",
+		"VNSTAT_TIMEZONE=UTC",
+		"REPORT_MODE=today",
+		"SEND_PREV_CYCLE_ON_RESET=true",
+		"TREND_DAYS=4",
+		"MONTHLY_LIMIT=500",
+		"BILLING_MODE=both",
+		"TRAFFIC_UNIT=GiB",
+		"REPORT_LANG=zh",
+	}, "\n") + "\n"
+	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+
+	for _, k := range []string{
+		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE",
+		"VNSTAT_TIMEZONE", "REPORT_MODE", "SEND_PREV_CYCLE_ON_RESET", "TREND_DAYS",
+		"MONTHLY_LIMIT", "BILLING_MODE", "TRAFFIC_UNIT", "REPORT_LANG",
+	} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+
+	// Case 1: 2026-12-22 08:00 CST (Toronto 2026-12-21 19:00 EST) -> still old cycle 11-22 ~ 12-21, no reset yet.
+	nowUTCFunc = func() time.Time { return time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC) }
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"--env", envFile, "--dry-run"}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("case 1 rc = %d, stderr=%s", rc, stderr.String())
+	}
+	out1 := stdout.String()
+	for _, want := range []string{
+		"计费周期: 2026-11-22 ~ 2026-12-21",
+		"统计截止: 2026-12-22",
+		"重置时区: America/Toronto",
+		"统计时区: Asia/Shanghai",
+		"单日统计 (2026-12-22)",
+		"计费流量: 32.00 GiB",
+		"HourlyDays 35",
+		"生成时间: 2026-12-22 08:00:00 CST",
+	} {
+		if !strings.Contains(out1, want) {
+			t.Errorf("case 1 missing %q in output:\n%s", want, out1)
+		}
+	}
+	if strings.Contains(out1, "上一周期最终结单") {
+		t.Errorf("case 1 must not attach previous cycle summary before Toronto reset:\n%s", out1)
+	}
+
+	// Case 2: 2026-12-23 08:00 CST (Toronto 2026-12-22 19:00 EST) -> new cycle 12-22 ~ 01-21,
+	// triggers previous cycle closing summary, current cycle = 103.00 GiB, today Dec 23 = 48.00 GiB,
+	// yesterday Dec 22 = 107.00 GiB, and 4 continuous trend days without truncation.
+	nowUTCFunc = func() time.Time { return time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC) }
+	stdout.Reset()
+	stderr.Reset()
+	rc = Run([]string{"--env", envFile, "--dry-run"}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("case 2 rc = %d, stderr=%s", rc, stderr.String())
+	}
+	out2 := stdout.String()
+	for _, want := range []string{
+		"计费周期: 2026-12-22 ~ 2027-01-21",
+		"统计截止: 2026-12-23",
+		"第 1/31 天",
+		"计费流量: 103.00 GiB",
+		"单日统计 (2026-12-23)",
+		"计费流量: 48.00 GiB",
+		"上一周期最终结单",
+		"计费周期: 2026-11-22 ~ 2026-12-21",
+		"计费流量: 102.00 GiB",
+		"12-23",
+		"12-22",
+		"107.00 GiB",
+		"12-21",
+		"72.00 GiB",
+		"12-20",
+		"48.00 GiB",
+		"生成时间: 2026-12-23 08:00:00 CST",
+	} {
+		if !strings.Contains(out2, want) {
+			t.Errorf("case 2 missing %q in output:\n%s", want, out2)
 		}
 	}
 }

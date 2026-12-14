@@ -83,14 +83,16 @@ type CycleContext struct {
 
 // Evaluation holds the full result of a single anomaly detection pass.
 type Evaluation struct {
-	ServerName        string
-	Interfaces        []string
-	ResetTimezoneName string
-	ResetTZ           *time.Location
-	EvaluatedAt       time.Time
-	BillingMode       string
-	TrafficUnit       string
-	UnitDivisor       int64
+	ServerName         string
+	Interfaces         []string
+	ResetTimezoneName  string
+	ResetTZ            *time.Location
+	ReportTimezoneName string
+	ReportTZ           *time.Location
+	EvaluatedAt        time.Time
+	BillingMode        string
+	TrafficUnit        string
+	UnitDivisor        int64
 
 	Granularity      string // "5m" or "1h"
 	FallbackToHourly bool
@@ -121,6 +123,25 @@ type Evaluation struct {
 	InterfaceUsages []InterfaceWindowUsage
 	RecentWindows   []WindowSample
 	CycleContext    *CycleContext
+}
+
+// DisplayTZ returns ReportTZ if set, falling back to ResetTZ or time.UTC.
+func (e Evaluation) DisplayTZ() *time.Location {
+	if e.ReportTZ != nil {
+		return e.ReportTZ
+	}
+	if e.ResetTZ != nil {
+		return e.ResetTZ
+	}
+	return time.UTC
+}
+
+// DisplayTimezoneName returns ReportTimezoneName if set, otherwise ResetTimezoneName.
+func (e Evaluation) DisplayTimezoneName() string {
+	if e.ReportTimezoneName != "" {
+		return e.ReportTimezoneName
+	}
+	return e.ResetTimezoneName
 }
 
 type bucketSeries struct {
@@ -418,19 +439,22 @@ func Evaluate(
 	if resetTZ == nil {
 		resetTZ = time.UTC
 	}
+	reportTZ := cfg.EffectiveReportTZ()
 
 	interfacesCopy := make([]string, len(cfg.Interfaces))
 	copy(interfacesCopy, cfg.Interfaces)
 
 	eval := Evaluation{
-		ServerName:        cfg.ServerName,
-		Interfaces:        interfacesCopy,
-		ResetTimezoneName: cfg.ResetTimezoneName,
-		ResetTZ:           resetTZ,
-		EvaluatedAt:       nowUTC.In(resetTZ),
-		BillingMode:       cfg.BillingMode,
-		TrafficUnit:       cfg.TrafficUnit,
-		UnitDivisor:       cfg.UnitDivisor(),
+		ServerName:         cfg.ServerName,
+		Interfaces:         interfacesCopy,
+		ResetTimezoneName:  cfg.ResetTimezoneName,
+		ResetTZ:            resetTZ,
+		ReportTimezoneName: cfg.EffectiveReportTimezoneName(),
+		ReportTZ:           reportTZ,
+		EvaluatedAt:        nowUTC.In(reportTZ),
+		BillingMode:        cfg.BillingMode,
+		TrafficUnit:        cfg.TrafficUnit,
+		UnitDivisor:        cfg.UnitDivisor(),
 		Window:            cfg.Anomaly.Window,
 		BaselineHours:     cfg.Anomaly.BaselineHours,
 		AbsLimit:          cfg.Anomaly.AbsLimit,

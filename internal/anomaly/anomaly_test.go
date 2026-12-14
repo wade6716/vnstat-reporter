@@ -357,3 +357,49 @@ func TestStateStoreAtomicPersistenceAndCorruptHandling(t *testing.T) {
 		t.Errorf("ResolveStatePath(memory) = %q, want empty", gotPath)
 	}
 }
+
+func TestEvaluateAndTransitionUseReportTZForDisplay(t *testing.T) {
+	toronto, err := time.LoadLocation("America/Toronto")
+	if err != nil {
+		t.Fatalf("load America/Toronto: %v", err)
+	}
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	cfg := baseAnomalyConfig()
+	cfg.ResetTimezoneName = "America/Toronto"
+	cfg.ResetTZ = toronto
+	cfg.ReportTimezoneName = "Asia/Shanghai"
+	cfg.ReportTZ = shanghai
+
+	now := time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC) // 08:00 CST, 19:00 EST (Dec 22)
+	s := makeFiveMinSeries("eth0", now, 12*12, 100*mib, 100*mib)
+	n := len(s.FiveMinute)
+	s.FiveMinute[n-3].Traffic = vnstat.TrafficBytes{Rx: 2 * gib}
+	s.FiveMinute[n-2].Traffic = vnstat.TrafficBytes{Rx: 2 * gib}
+	s.FiveMinute[n-1].Traffic = vnstat.TrafficBytes{Rx: 2 * gib}
+
+	eval, err := Evaluate(cfg, []vnstat.InterfaceSeries{s}, nil, now)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if !eval.Triggered {
+		t.Fatalf("expected anomaly triggered")
+	}
+	if eval.DisplayTZ().String() != "Asia/Shanghai" || eval.DisplayTimezoneName() != "Asia/Shanghai" {
+		t.Errorf("DisplayTZ=%s (%s), want Asia/Shanghai", eval.DisplayTZ(), eval.DisplayTimezoneName())
+	}
+	if eval.EvaluatedAt.Location().String() != "Asia/Shanghai" || eval.EvaluatedAt.Day() != 23 || eval.EvaluatedAt.Hour() != 8 {
+		t.Errorf("EvaluatedAt = %s, want 2026-12-23 08:00 CST", eval.EvaluatedAt)
+	}
+
+	_, ev := EvaluateTransition(State{}, eval, cfg.Anomaly, now)
+	if ev.Action != ActionAlert {
+		t.Fatalf("expected ActionAlert, got %s", ev.Action)
+	}
+	if ev.IncidentStart.Location().String() != "Asia/Shanghai" || ev.PeakAt.Location().String() != "Asia/Shanghai" {
+		t.Errorf("incident timestamps should use Asia/Shanghai, got start=%s peak=%s", ev.IncidentStart.Location(), ev.PeakAt.Location())
+	}
+}

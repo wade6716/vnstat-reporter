@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-14
+
+### Added
+- **Decoupled Report Timezone (`REPORT_TIMEZONE`)**: Added optional `REPORT_TIMEZONE` configuration (defaults to `RESET_TIMEZONE` when unset or blank for 100% backward compatibility). `RESET_TIMEZONE` strictly governs monthly billing cycle boundaries, cycle totals, `IsResetDay()`, and reset-day closing summaries, while `REPORT_TIMEZONE` governs daily cutoffs (`ReportDay`), day-over-day comparison, recent daily breakdown tables, `--daemon` `SCHEDULE_TIME`, report `GeneratedAt`, and anomaly alert display windows.
+- **Dual-Timezone Report Output**: Text, HTML Email, and Telegram HTML reports now render both `Reset Timezone` and `Report Timezone` whenever they differ, while preserving the compact single-timezone layout when identical.
+
+### Fixed
+- **Multi-Day `ExactSingleDays` in `daily_approx` Mode**: Removed the 2-day hardcoding (`endDate` and `endDate - 1`) in `vnstat` and `analytics`; all covered days in `hourlyEntries` across the requested `TREND_DAYS` window now receive timezone-exact hourly aggregations in `ExactSingleDays`, eliminating cross-timezone traffic drops or mismatches on day 3+ in recent daily breakdown tables.
+- **`HourlyDays` Directive in Tips & Docs**: Corrected invalid `HourlyHours 48` / `HourlyHours 800` references in report notes (`formatter.go`) and documentation (`README.md`, `README_zh.md`) to valid `vnStat 2.x` directives (`HourlyDays 4` default / `HourlyDays 35` for full-cycle hourly precision).
+
 ## [2.1.0] - 2026-12-08
 
 ### Added
@@ -47,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wade6716/vnstat-reporter/compare/v1.0.1...v2.0.0

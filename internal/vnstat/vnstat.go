@@ -316,7 +316,50 @@ func parseHourlyRecords(traffic *TrafficPayload, multiplier int64, vnstatTZ *tim
 	return entries
 }
 
+// AggregateOptions configures decoupled cycle-total aggregation (in ResetTZ) and
+// daily breakdown aggregation (in ReportTZ).
+type AggregateOptions struct {
+	CycleStart           billing.Date
+	CycleEnd             billing.Date   // Inclusive cutoff date in ResetTZ for daily-record fallback
+	CycleEndExclusiveUTC time.Time      // Optional explicit exclusive UTC end bound for CycleTotal
+	ResetTZ              *time.Location // Timezone for billing cycle totals (defaults to time.UTC)
+	ReportDay            billing.Date   // Cutoff calendar day in ReportTZ for daily breakdown (defaults to CycleEnd)
+	ReportTZ             *time.Location // Timezone for daily breakdown (defaults to ResetTZ)
+	VnstatTZ             *time.Location // Timezone used by vnStat timestamps (defaults to time.UTC)
+	TrendDays            int            // Number of recent days requested (ensures multi-day ExactSingleDays coverage)
+	NowUTC               time.Time
+}
+
+func minDate(a, b billing.Date) billing.Date {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func maxDate(a, b billing.Date) billing.Date {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func sameLocation(a, b *time.Location) bool {
+	return a == b || (a != nil && b != nil && a.String() == b.String())
+}
+
+func dayStartUTC(d billing.Date, loc *time.Location) time.Time {
+	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, loc).UTC()
+}
+
+func dayEndExclusiveUTC(d billing.Date, loc *time.Location) time.Time {
+	return dayStartUTC(d.AddDays(1), loc)
+}
+
 func offsetsMatch(startDate, endDate billing.Date, locA, locB *time.Location) bool {
+	if endDate.Before(startDate) {
+		startDate, endDate = endDate, startDate
+	}
 	midDate := startDate.AddDays(endDate.SubDays(startDate) / 2)
 	probeDates := []billing.Date{startDate, endDate, midDate}
 	for _, d := range probeDates {
@@ -329,36 +372,260 @@ func offsetsMatch(startDate, endDate billing.Date, locA, locB *time.Location) bo
 	return true
 }
 
-func aggregateFromHours(hourlyEntries []hourlyRecord, startUTC, endUTC time.Time, resetTZ *time.Location) map[billing.Date]TrafficBytes {
+func aggregateFromHoursRange(hourlyEntries []hourlyRecord, startUTC, endExclusiveUTC time.Time, targetTZ *time.Location) map[billing.Date]TrafficBytes {
 	buckets := make(map[billing.Date]TrafficBytes)
 	for _, entry := range hourlyEntries {
-		if !entry.atUTC.Before(startUTC) && !entry.atUTC.After(endUTC) {
-			localDate := billing.DateFromTime(entry.atUTC.In(resetTZ))
+		if !entry.atUTC.Before(startUTC) && entry.atUTC.Before(endExclusiveUTC) {
+			localDate := billing.DateFromTime(entry.atUTC.In(targetTZ))
 			buckets[localDate] = buckets[localDate].Add(entry.tb)
 		}
 	}
 	return buckets
 }
 
-func dayCoveredByHours(targetDay billing.Date, hourlyEntries []hourlyRecord, resetTZ *time.Location, nowUTC time.Time) bool {
+func dayCoveredByHours(targetDay billing.Date, hourlyEntries []hourlyRecord, targetTZ *time.Location, nowUTC time.Time) bool {
 	if len(hourlyEntries) == 0 {
 		return false
 	}
 	earliestUTC := hourlyEntries[0].atUTC
 	latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
 
-	dayStartUTC := time.Date(targetDay.Year, targetDay.Month, targetDay.Day, 0, 0, 0, 0, resetTZ).UTC()
-	dayEndUTC := time.Date(targetDay.Year, targetDay.Month, targetDay.Day, 23, 59, 59, 0, resetTZ).UTC()
+	startUTC := dayStartUTC(targetDay, targetTZ)
+	endExclUTC := dayEndExclusiveUTC(targetDay, targetTZ)
 
-	effectiveEndUTC := dayEndUTC
+	effectiveEndUTC := endExclUTC
 	if nowUTC.Before(effectiveEndUTC) {
 		effectiveEndUTC = nowUTC
 	}
-	if effectiveEndUTC.Before(dayStartUTC) {
+	if effectiveEndUTC.Before(startUTC) {
 		return false
 	}
 
-	return !earliestUTC.After(dayStartUTC) && !latestUTC.Add(time.Hour).Before(effectiveEndUTC)
+	return !earliestUTC.After(startUTC) && !latestUTC.Add(time.Hour).Before(effectiveEndUTC)
+}
+
+// AggregateInterfaceTrafficWithOptions aggregates traffic from parsed vnStat JSON
+// with decoupled billing-cycle timezone (ResetTZ) and daily-report timezone (ReportTZ).
+func AggregateInterfaceTrafficWithOptions(
+	data Payload,
+	iface string,
+	opts AggregateOptions,
+) (InterfaceTraffic, error) {
+	traffic, multiplier, err := extractInterfaceSection(data, iface)
+	if err != nil {
+		return InterfaceTraffic{}, err
+	}
+
+	resetTZ := opts.ResetTZ
+	if resetTZ == nil {
+		resetTZ = time.UTC
+	}
+	reportTZ := opts.ReportTZ
+	if reportTZ == nil {
+		reportTZ = resetTZ
+	}
+	vnstatTZ := opts.VnstatTZ
+	if vnstatTZ == nil {
+		vnstatTZ = time.UTC
+	}
+
+	nowUTC := opts.NowUTC
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+
+	cycleStart := opts.CycleStart
+	cycleEnd := opts.CycleEnd
+	reportDay := opts.ReportDay
+	if reportDay == (billing.Date{}) {
+		reportDay = cycleEnd
+	}
+	sameReportReset := sameLocation(reportTZ, resetTZ)
+
+	dayRecords := parseDailyRecords(traffic, multiplier)
+	hourlyEntries := parseHourlyRecords(traffic, multiplier, vnstatTZ)
+
+	hasOlderVnstatDays := false
+	if len(hourlyEntries) > 0 {
+		earliestDayInVnstatTZ := billing.DateFromTime(hourlyEntries[0].atUTC.In(vnstatTZ))
+		for d := range dayRecords {
+			if d.Before(earliestDayInVnstatTZ) {
+				hasOlderVnstatDays = true
+				break
+			}
+		}
+	}
+
+	// Part A: Aggregate CycleTotal and TimezonePrecision strictly in resetTZ.
+	rangeStartUTC := dayStartUTC(cycleStart, resetTZ)
+	cycleMaxEndExclUTC := dayEndExclusiveUTC(cycleEnd, resetTZ)
+	rangeEndExclUTC := cycleMaxEndExclUTC
+	if !opts.CycleEndExclusiveUTC.IsZero() {
+		customEnd := opts.CycleEndExclusiveUTC.UTC()
+		if customEnd.Before(rangeEndExclUTC) {
+			rangeEndExclUTC = customEnd
+		}
+	}
+	effectiveRangeEndExclUTC := rangeEndExclUTC
+	if nowUTC.Before(effectiveRangeEndExclUTC) {
+		effectiveRangeEndExclUTC = nowUTC
+	}
+	subDayCutoff := !opts.CycleEndExclusiveUTC.IsZero() &&
+		effectiveRangeEndExclUTC.Before(cycleMaxEndExclUTC) &&
+		effectiveRangeEndExclUTC.Before(nowUTC)
+
+	var cycleTotal TrafficBytes
+	var precision string
+	var cycleHourlyBuckets map[billing.Date]TrafficBytes
+
+	switch {
+	case !opts.CycleEndExclusiveUTC.IsZero() && !effectiveRangeEndExclUTC.After(rangeStartUTC):
+		// Explicit cutoff ended before the cycle started (e.g., yesterday in ReportTZ precedes ResetTZ cycle start).
+		precision = "exact"
+	case offsetsMatch(cycleStart, cycleEnd, resetTZ, vnstatTZ) && !subDayCutoff:
+		for d, tb := range dayRecords {
+			if !d.Before(cycleStart) && !d.After(cycleEnd) {
+				cycleTotal = cycleTotal.Add(tb)
+			}
+		}
+		precision = "exact"
+	case !effectiveRangeEndExclUTC.After(rangeStartUTC):
+		precision = "exact"
+	default:
+		hourlyCovered := false
+		if len(hourlyEntries) > 0 {
+			earliestUTC := hourlyEntries[0].atUTC
+			latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
+			earliestDayInResetTZ := billing.DateFromTime(earliestUTC.In(resetTZ))
+
+			hasOlderDays := false
+			for d := range dayRecords {
+				if d.Before(earliestDayInResetTZ) {
+					hasOlderDays = true
+					break
+				}
+			}
+
+			rangeStartCovered := !earliestUTC.After(rangeStartUTC) || (!hasOlderDays && !earliestDayInResetTZ.Before(cycleStart))
+			rangeEndCovered := !latestUTC.Add(time.Hour).Before(effectiveRangeEndExclUTC)
+			if rangeStartCovered && rangeEndCovered {
+				cycleHourlyBuckets = aggregateFromHoursRange(hourlyEntries, rangeStartUTC, effectiveRangeEndExclUTC, resetTZ)
+				for _, tb := range cycleHourlyBuckets {
+					cycleTotal = cycleTotal.Add(tb)
+				}
+				precision = "hourly_exact"
+				hourlyCovered = true
+			}
+		}
+		if !hourlyCovered {
+			fallbackEnd := cycleEnd
+			if subDayCutoff {
+				fallbackEnd = minDate(cycleEnd, billing.DateFromTime(effectiveRangeEndExclUTC.Add(-time.Second).In(resetTZ)))
+			}
+			for d, tb := range dayRecords {
+				if !d.Before(cycleStart) && !d.After(fallbackEnd) {
+					cycleTotal = cycleTotal.Add(tb)
+				}
+			}
+			precision = "daily_approx"
+		}
+	}
+
+	// Part B: Aggregate DailyRecords and ExactSingleDays in reportTZ.
+	trendSpan := opts.TrendDays - 1
+	if trendSpan < 1 {
+		trendSpan = 1
+	}
+	dailyWindowStart := reportDay.AddDays(-trendSpan)
+	dailyMin := cycleStart
+	dailyMax := cycleEnd
+	if !sameReportReset {
+		dailyMin = minDate(cycleStart, dailyWindowStart)
+		dailyMax = maxDate(cycleEnd, reportDay)
+	}
+
+	probeStart := minDate(dailyMin, dailyWindowStart)
+	probeEnd := maxDate(dailyMax, reportDay)
+
+	var dailyRecords map[billing.Date]TrafficBytes
+	var exactSingleDays map[billing.Date]TrafficBytes
+
+	if offsetsMatch(probeStart, probeEnd, reportTZ, vnstatTZ) {
+		dailyRecords = make(map[billing.Date]TrafficBytes)
+		for d, tb := range dayRecords {
+			if !d.Before(dailyMin) && !d.After(dailyMax) {
+				dailyRecords[d] = tb
+			}
+		}
+		exactSingleDays = map[billing.Date]TrafficBytes{}
+	} else {
+		exactSingleDays = make(map[billing.Date]TrafficBytes)
+		if precision == "hourly_exact" && sameReportReset {
+			for d, tb := range cycleHourlyBuckets {
+				exactSingleDays[d] = tb
+			}
+		}
+
+		if len(hourlyEntries) > 0 {
+			earliestReportDay := billing.DateFromTime(hourlyEntries[0].atUTC.In(reportTZ))
+			firstCand := minDate(earliestReportDay, dailyWindowStart)
+			lastCand := maxDate(reportDay, cycleEnd)
+			latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
+
+			for d := firstCand; !d.After(lastCand); d = d.AddDays(1) {
+				dStart := dayStartUTC(d, reportTZ)
+				dEnd := dayEndExclusiveUTC(d, reportTZ)
+				if nowUTC.Before(dEnd) {
+					dEnd = nowUTC
+				}
+				if dEnd.Before(dStart) {
+					continue
+				}
+				covered := dayCoveredByHours(d, hourlyEntries, reportTZ, nowUTC)
+				if !covered && !hasOlderVnstatDays && !d.Before(earliestReportDay) && !latestUTC.Add(time.Hour).Before(dEnd) {
+					// Brand-new vnStat DB with no older daily records: hourly history is complete from boot.
+					covered = true
+				}
+				if covered {
+					buckets := aggregateFromHoursRange(hourlyEntries, dStart, dEnd, reportTZ)
+					exactSingleDays[d] = buckets[d]
+				}
+			}
+		}
+
+		if precision == "hourly_exact" && sameReportReset {
+			dailyRecords = cycleHourlyBuckets
+		} else if precision == "hourly_exact" {
+			dailyRecords = make(map[billing.Date]TrafficBytes, len(exactSingleDays))
+			if hasOlderVnstatDays {
+				for d, tb := range dayRecords {
+					if !d.Before(dailyMin) && !d.After(dailyMax) {
+						dailyRecords[d] = tb
+					}
+				}
+			}
+			for d, tb := range exactSingleDays {
+				dailyRecords[d] = tb
+			}
+		} else {
+			dailyRecords = make(map[billing.Date]TrafficBytes)
+			for d, tb := range dayRecords {
+				if !d.Before(dailyMin) && !d.After(dailyMax) {
+					dailyRecords[d] = tb
+				}
+			}
+		}
+	}
+
+	return InterfaceTraffic{
+		Interface:         iface,
+		CycleTotal:        cycleTotal,
+		DailyRecords:      dailyRecords,
+		ExactSingleDays:   exactSingleDays,
+		TimezonePrecision: precision,
+	}, nil
 }
 
 // AggregateInterfaceTraffic aggregates traffic from parsed vnStat JSON with timezone awareness.
@@ -371,114 +638,15 @@ func AggregateInterfaceTraffic(
 	vnstatTZ *time.Location,
 	nowUTC time.Time,
 ) (InterfaceTraffic, error) {
-	traffic, multiplier, err := extractInterfaceSection(data, iface)
-	if err != nil {
-		return InterfaceTraffic{}, err
-	}
-
-	dayRecords := parseDailyRecords(traffic, multiplier)
-	hourlyEntries := parseHourlyRecords(traffic, multiplier, vnstatTZ)
-	if nowUTC.IsZero() {
-		nowUTC = time.Now().UTC()
-	} else {
-		nowUTC = nowUTC.UTC()
-	}
-
-	// Fast path: server timezone matches reset timezone
-	if offsetsMatch(startDate, endDate, resetTZ, vnstatTZ) {
-		filtered := make(map[billing.Date]TrafficBytes)
-		var total TrafficBytes
-		for d, tb := range dayRecords {
-			if !d.Before(startDate) && !d.After(endDate) {
-				filtered[d] = tb
-				total = total.Add(tb)
-			}
-		}
-		return InterfaceTraffic{
-			Interface:         iface,
-			CycleTotal:        total,
-			DailyRecords:      filtered,
-			ExactSingleDays:   map[billing.Date]TrafficBytes{},
-			TimezonePrecision: "exact",
-		}, nil
-	}
-
-	// Cross-timezone path: prefer hourly data if it covers the entire requested range
-	rangeStartUTC := time.Date(startDate.Year, startDate.Month, startDate.Day, 0, 0, 0, 0, resetTZ).UTC()
-	rangeEndUTC := time.Date(endDate.Year, endDate.Month, endDate.Day, 23, 59, 59, 0, resetTZ).UTC()
-
-	effectiveRangeEndUTC := rangeEndUTC
-	if nowUTC.Before(effectiveRangeEndUTC) {
-		effectiveRangeEndUTC = nowUTC
-	}
-
-	if len(hourlyEntries) > 0 {
-		earliestUTC := hourlyEntries[0].atUTC
-		latestUTC := hourlyEntries[len(hourlyEntries)-1].atUTC
-		earliestDayInResetTZ := billing.DateFromTime(earliestUTC.In(resetTZ))
-
-		hasOlderDays := false
-		for d := range dayRecords {
-			if d.Before(earliestDayInResetTZ) {
-				hasOlderDays = true
-				break
-			}
-		}
-
-		rangeStartCovered := !earliestUTC.After(rangeStartUTC) || (!hasOlderDays && !earliestDayInResetTZ.Before(startDate))
-		rangeEndCovered := !latestUTC.Add(time.Hour).Before(effectiveRangeEndUTC)
-
-		if rangeStartCovered && rangeEndCovered && !effectiveRangeEndUTC.Before(rangeStartUTC) {
-			hourlyDaily := aggregateFromHours(hourlyEntries, rangeStartUTC, rangeEndUTC, resetTZ)
-			var total TrafficBytes
-			for _, tb := range hourlyDaily {
-				total = total.Add(tb)
-			}
-			exactCopy := make(map[billing.Date]TrafficBytes, len(hourlyDaily))
-			for d, tb := range hourlyDaily {
-				exactCopy[d] = tb
-			}
-			return InterfaceTraffic{
-				Interface:         iface,
-				CycleTotal:        total,
-				DailyRecords:      hourlyDaily,
-				ExactSingleDays:   exactCopy,
-				TimezonePrecision: "hourly_exact",
-			}, nil
-		}
-	}
-
-	// Fallback: use daily records for the cycle sum (no double counting),
-	// and compute timezone-exact single-day records for recent days covered by hourly data.
-	filtered := make(map[billing.Date]TrafficBytes)
-	var total TrafficBytes
-	for d, tb := range dayRecords {
-		if !d.Before(startDate) && !d.After(endDate) {
-			filtered[d] = tb
-			total = total.Add(tb)
-		}
-	}
-
-	exactSingleDays := make(map[billing.Date]TrafficBytes)
-	for _, candidate := range []billing.Date{endDate, endDate.AddDays(-1)} {
-		if candidate.Before(startDate) {
-			continue
-		}
-		if dayCoveredByHours(candidate, hourlyEntries, resetTZ, nowUTC) {
-			cStart := time.Date(candidate.Year, candidate.Month, candidate.Day, 0, 0, 0, 0, resetTZ).UTC()
-			cEnd := time.Date(candidate.Year, candidate.Month, candidate.Day, 23, 59, 59, 0, resetTZ).UTC()
-			dayBuckets := aggregateFromHours(hourlyEntries, cStart, cEnd, resetTZ)
-			exactSingleDays[candidate] = dayBuckets[candidate]
-		}
-	}
-
-	return InterfaceTraffic{
-		Interface:         iface,
-		CycleTotal:        total,
-		DailyRecords:      filtered,
-		ExactSingleDays:   exactSingleDays,
-		TimezonePrecision: "daily_approx",
-	}, nil
+	return AggregateInterfaceTrafficWithOptions(data, iface, AggregateOptions{
+		CycleStart: startDate,
+		CycleEnd:   endDate,
+		ResetTZ:    resetTZ,
+		ReportDay:  endDate,
+		ReportTZ:   resetTZ,
+		VnstatTZ:   vnstatTZ,
+		NowUTC:     nowUTC,
+	})
 }
 
 // FetchRawInterfaces runs vnStat once per interface and returns parsed payloads.
@@ -494,6 +662,27 @@ func FetchRawInterfaces(vnstatBin string, interfaces []string) (map[string]Paylo
 	return result, nil
 }
 
+// AggregateRawInterfacesWithOptions aggregates traffic for multiple interfaces from pre-fetched vnStat payloads.
+func AggregateRawInterfacesWithOptions(
+	rawByIface map[string]Payload,
+	interfaces []string,
+	opts AggregateOptions,
+) ([]InterfaceTraffic, error) {
+	results := make([]InterfaceTraffic, 0, len(interfaces))
+	for _, iface := range interfaces {
+		res, err := AggregateInterfaceTrafficWithOptions(
+			rawByIface[iface],
+			iface,
+			opts,
+		)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
 // AggregateRawInterfaces aggregates traffic for multiple interfaces from pre-fetched vnStat payloads.
 func AggregateRawInterfaces(
 	rawByIface map[string]Payload,
@@ -504,23 +693,15 @@ func AggregateRawInterfaces(
 	vnstatTZ *time.Location,
 	nowUTC time.Time,
 ) ([]InterfaceTraffic, error) {
-	results := make([]InterfaceTraffic, 0, len(interfaces))
-	for _, iface := range interfaces {
-		res, err := AggregateInterfaceTraffic(
-			rawByIface[iface],
-			iface,
-			startDate,
-			endDate,
-			resetTZ,
-			vnstatTZ,
-			nowUTC,
-		)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, res)
-	}
-	return results, nil
+	return AggregateRawInterfacesWithOptions(rawByIface, interfaces, AggregateOptions{
+		CycleStart: startDate,
+		CycleEnd:   endDate,
+		ResetTZ:    resetTZ,
+		ReportDay:  endDate,
+		ReportTZ:   resetTZ,
+		VnstatTZ:   vnstatTZ,
+		NowUTC:     nowUTC,
+	})
 }
 
 // ExtractInterfaceSeries extracts 5-minute and hourly time-series buckets for a single interface.

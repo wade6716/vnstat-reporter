@@ -92,11 +92,28 @@ func executeOnce(
 	prevCycleFlag bool,
 	stdout io.Writer,
 ) int {
-	nowUTC := time.Now().UTC()
-	nowInResetTZ := nowUTC.In(cfg.ResetTZ)
-	reportDate := billing.ResolveReportDate(nowInResetTZ, cfg.ReportMode, overrideDate)
+	nowUTC := nowUTCFunc().UTC()
+	resetTZ := cfg.ResetTZ
+	if resetTZ == nil {
+		resetTZ = time.UTC
+	}
+	reportTZ := cfg.EffectiveReportTZ()
+	reportTZName := cfg.EffectiveReportTimezoneName()
+	separateReportTZ := cfg.HasSeparateReportTimezone()
 
-	currentCycle, err := billing.GetBillingCycle(reportDate, cfg.ResetDay)
+	nowInResetTZ := nowUTC.In(resetTZ)
+	nowInReportTZ := nowUTC.In(reportTZ)
+
+	var cycleRefDate billing.Date
+	if overrideDate != nil {
+		cycleRefDate = *overrideDate
+	} else if !separateReportTZ {
+		cycleRefDate = billing.ResolveReportDate(nowInResetTZ, cfg.ReportMode, nil)
+	} else {
+		cycleRefDate = billing.DateFromTime(nowInResetTZ)
+	}
+
+	currentCycle, err := billing.GetBillingCycle(cycleRefDate, cfg.ResetDay)
 	if err != nil {
 		slog.Error(fmt.Sprintf("Failed to resolve billing cycle: %v", err))
 		return 1
@@ -104,20 +121,44 @@ func executeOnce(
 
 	var targetCycle billing.BillingCycle
 	var effectiveMode string
+	var reportDay billing.Date
+	var cycleEndExclUTC time.Time
+
 	if prevCycleFlag {
 		targetCycle = billing.GetPreviousBillingCycle(currentCycle)
 		effectiveMode = "prev_cycle"
+		reportDay = targetCycle.EndDate
 	} else {
 		targetCycle = currentCycle
 		effectiveMode = cfg.ReportMode
+		reportDay = billing.ResolveReportDate(nowInReportTZ, cfg.ReportMode, overrideDate)
+		if overrideDate == nil {
+			nextCycleEnd := targetCycle.EndDate.AddDays(1)
+			cycleMaxEndExcl := time.Date(nextCycleEnd.Year, nextCycleEnd.Month, nextCycleEnd.Day, 0, 0, 0, 0, resetTZ).UTC()
+			if cfg.ReportMode == "today" {
+				cycleEndExclUTC = nowUTC
+				if cycleMaxEndExcl.Before(cycleEndExclUTC) {
+					cycleEndExclUTC = cycleMaxEndExcl
+				}
+			} else if cfg.ReportMode == "yesterday" && separateReportTZ {
+				nextRep := reportDay.AddDays(1)
+				repEndExcl := time.Date(nextRep.Year, nextRep.Month, nextRep.Day, 0, 0, 0, 0, reportTZ).UTC()
+				cycleEndExclUTC = repEndExcl
+				if cycleMaxEndExcl.Before(cycleEndExclUTC) {
+					cycleEndExclUTC = cycleMaxEndExcl
+				}
+			}
+		}
 	}
 
 	slog.Debug(fmt.Sprintf(
-		"Resolved cycle=%s~%s (cutoff=%s, tz=%s, mode=%s)",
+		"Resolved cycle=%s~%s (cutoff=%s, report_day=%s, reset_tz=%s, report_tz=%s, mode=%s)",
 		targetCycle.StartDate,
 		targetCycle.EndDate,
 		targetCycle.ReferenceDate,
+		reportDay,
 		cfg.ResetTimezoneName,
+		reportTZName,
 		effectiveMode,
 	))
 
@@ -127,14 +168,20 @@ func executeOnce(
 		return 1
 	}
 
-	ifaceResults, err := vnstat.AggregateRawInterfaces(
+	ifaceResults, err := vnstat.AggregateRawInterfacesWithOptions(
 		rawByIface,
 		cfg.Interfaces,
-		targetCycle.StartDate,
-		targetCycle.ReferenceDate,
-		cfg.ResetTZ,
-		cfg.VnstatTZ,
-		nowUTC,
+		vnstat.AggregateOptions{
+			CycleStart:           targetCycle.StartDate,
+			CycleEnd:             targetCycle.ReferenceDate,
+			CycleEndExclusiveUTC: cycleEndExclUTC,
+			ResetTZ:              resetTZ,
+			ReportDay:            reportDay,
+			ReportTZ:             reportTZ,
+			VnstatTZ:             cfg.VnstatTZ,
+			TrendDays:            cfg.TrendDays,
+			NowUTC:               nowUTC,
+		},
 	)
 	if err != nil {
 		slog.Error(fmt.Sprintf("Failed to aggregate traffic from vnStat: %v", err))
@@ -144,14 +191,18 @@ func executeOnce(
 	var prevCycleSummary *analytics.PrevCycleSummary
 	if !prevCycleFlag && cfg.SendPrevCycleOnReset && targetCycle.IsResetDay() {
 		prevCycle := billing.GetPreviousBillingCycle(targetCycle)
-		prevIfaceResults, err := vnstat.AggregateRawInterfaces(
+		prevIfaceResults, err := vnstat.AggregateRawInterfacesWithOptions(
 			rawByIface,
 			cfg.Interfaces,
-			prevCycle.StartDate,
-			prevCycle.EndDate,
-			cfg.ResetTZ,
-			cfg.VnstatTZ,
-			nowUTC,
+			vnstat.AggregateOptions{
+				CycleStart: prevCycle.StartDate,
+				CycleEnd:   prevCycle.EndDate,
+				ResetTZ:    resetTZ,
+				ReportDay:  prevCycle.EndDate,
+				ReportTZ:   resetTZ,
+				VnstatTZ:   cfg.VnstatTZ,
+				NowUTC:     nowUTC,
+			},
 		)
 		if err != nil {
 			slog.Error(fmt.Sprintf("Failed to aggregate previous cycle traffic: %v", err))
@@ -164,11 +215,12 @@ func executeOnce(
 		}
 	}
 
-	report, err := analytics.BuildReport(
+	report, err := analytics.BuildReportForDay(
 		cfg,
 		targetCycle,
+		reportDay,
 		ifaceResults,
-		nowInResetTZ,
+		nowInReportTZ,
 		effectiveMode,
 		prevCycleSummary,
 	)
@@ -364,11 +416,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&envPath, "env", "", "Path to custom .env file.")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print the formatted report/alert to stdout without sending any notifications.")
 	fs.StringVar(&formatFlag, "format", "text", "Preview output format when using --dry-run (text, html, telegram).")
-	fs.StringVar(&dateFlag, "date", "", "Override report cutoff date in YYYY-MM-DD (interpreted in RESET_TIMEZONE).")
+	fs.StringVar(&dateFlag, "date", "", "Override report cutoff date in YYYY-MM-DD (interpreted in RESET_TIMEZONE / REPORT_TIMEZONE).")
 	fs.BoolVar(&prevCycle, "prev-cycle", false, "Generate a closing report for the previous complete billing cycle.")
 	fs.Var(&channels, "channel", fmt.Sprintf("Override notification channel(s) (%s; comma-separated or repeatable).", strings.Join(config.ValidChannels, ", ")))
 	fs.StringVar(&langFlag, "lang", "", "Override report language (zh or en).")
-	fs.BoolVar(&daemonMode, "daemon", false, "Run continuously using the built-in timezone-aware scheduler (SCHEDULE_TIME in RESET_TIMEZONE, plus anomaly monitor if ANOMALY_ENABLED=true).")
+	fs.BoolVar(&daemonMode, "daemon", false, "Run continuously using the built-in timezone-aware scheduler (SCHEDULE_TIME in REPORT_TIMEZONE, plus anomaly monitor if ANOMALY_ENABLED=true).")
 	fs.BoolVar(&checkAnomaly, "check-anomaly", false, "Run a single real-time traffic anomaly check and exit (ideal for Cron or --dry-run testing).")
 	fs.BoolVar(&verbose, "verbose", false, "Enable verbose debug logging.")
 	fs.BoolVar(&verbose, "v", false, "Enable verbose debug logging (shorthand).")
@@ -505,8 +557,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 		opts := scheduler.DaemonOptions{
 			RunReport:     runJob,
-			Location:      cfg.ResetTZ,
-			TimezoneName:  cfg.ResetTimezoneName,
+			Location:      cfg.EffectiveReportTZ(),
+			TimezoneName:  cfg.EffectiveReportTimezoneName(),
 			ScheduleTimes: cfg.ScheduleTimes,
 			RunOnStart:    cfg.RunOnStart,
 		}

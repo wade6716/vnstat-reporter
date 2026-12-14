@@ -314,7 +314,7 @@ func FormatAnomalyPlainText(event anomaly.AlertEvent, lang string) string {
 		strings.Repeat("=", 48),
 		fmt.Sprintf("%s: %s", str(lang, "server"), eval.ServerName),
 		fmt.Sprintf("%s: %s", str(lang, "interfaces"), strings.Join(eval.Interfaces, ", ")),
-		fmt.Sprintf("%s: %s (%s)", aStr(lang, "window_label"), formatWindowRange(eval.CurrentWindow, eval.ResetTZ, lang), anomaly.FormatDurationCompact(eval.Window)),
+		fmt.Sprintf("%s: %s (%s)", aStr(lang, "window_label"), formatWindowRange(eval.CurrentWindow, eval.DisplayTZ(), lang), anomaly.FormatDurationCompact(eval.Window)),
 		fmt.Sprintf("%s: %s", aStr(lang, "granularity"), granularityText(eval, lang)),
 		fmt.Sprintf("%s: %s", str(lang, "billing_mode"), billingLabel(lang, eval.BillingMode)),
 	}
@@ -400,7 +400,7 @@ func FormatAnomalyPlainText(event anomaly.AlertEvent, lang string) string {
 			}
 			lines = append(lines, fmt.Sprintf(
 				"%s %-13s %7.2f %s %7.2f %s %7.2f %s %7s",
-				mark, formatShortWindowRange(w, eval.ResetTZ), w.Rx, u, w.Tx, u, w.Billable, u, formatRatio(w.Ratio),
+				mark, formatShortWindowRange(w, eval.DisplayTZ()), w.Rx, u, w.Tx, u, w.Billable, u, formatRatio(w.Ratio),
 			))
 		}
 	}
@@ -532,7 +532,7 @@ func FormatAnomalyHTMLEmail(event anomaly.AlertEvent, lang string) string {
 					"<td style='padding:6px 8px;border-bottom:1px solid #e2e8f0;text-align:right;'>%s</td>"+
 					"</tr>",
 				rowStyle,
-				esc(formatShortWindowRange(w, eval.ResetTZ)),
+				esc(formatShortWindowRange(w, eval.DisplayTZ())),
 				w.Rx, u, w.Tx, u, w.Billable, u, esc(formatRatio(w.Ratio)),
 			)
 		}
@@ -607,7 +607,7 @@ func FormatAnomalyHTMLEmail(event anomaly.AlertEvent, lang string) string {
 		esc(lang),
 		accent,
 		esc(title), esc(eval.ServerName),
-		esc(formatWindowRange(eval.CurrentWindow, eval.ResetTZ, lang)), esc(anomaly.FormatDurationCompact(eval.Window)),
+		esc(formatWindowRange(eval.CurrentWindow, eval.DisplayTZ(), lang)), esc(anomaly.FormatDurationCompact(eval.Window)),
 		esc(str(lang, "interfaces")), esc(strings.Join(eval.Interfaces, ", ")),
 		esc(aStr(lang, "granularity")), esc(granularityText(eval, lang)),
 		esc(str(lang, "billing_mode")), esc(billingLabel(lang, eval.BillingMode)),
@@ -646,7 +646,7 @@ func FormatAnomalyTelegramHTML(event anomaly.AlertEvent, lang string) string {
 	lines := []string{
 		fmt.Sprintf("%s <b>%s | %s</b>", icon, esc(title), esc(eval.ServerName)),
 		fmt.Sprintf("🌐 <code>%s</code>  ·  ⏱ <code>%s</code>", esc(strings.Join(eval.Interfaces, ", ")), esc(anomaly.FormatDurationCompact(eval.Window))),
-		fmt.Sprintf("🕒 %s", esc(formatWindowRange(eval.CurrentWindow, eval.ResetTZ, lang))),
+		fmt.Sprintf("🕒 %s", esc(formatWindowRange(eval.CurrentWindow, eval.DisplayTZ(), lang))),
 	}
 
 	reasons := anomalyReasonLines(event, lang)
@@ -715,7 +715,7 @@ func FormatAnomalyTelegramHTML(event anomaly.AlertEvent, lang string) string {
 			if w.Anomalous {
 				flag = "!"
 			}
-			rows = append(rows, fmt.Sprintf("%s%s  =%6.2f  %5s", flag, formatShortWindowRange(w, eval.ResetTZ), w.Billable, formatRatio(w.Ratio)))
+			rows = append(rows, fmt.Sprintf("%s%s  =%6.2f  %5s", flag, formatShortWindowRange(w, eval.DisplayTZ()), w.Billable, formatRatio(w.Ratio)))
 		}
 		lines = append(lines,
 			"",
@@ -763,7 +763,7 @@ func FormatAnomalyCheckDiagnostic(event anomaly.AlertEvent, lang string) string 
 
 	if eval.SkippedReason != "no_data" && eval.SkippedReason != "stale_data" {
 		lines = append(lines,
-			fmt.Sprintf("%s: %s (%s)", aStr(lang, "window_label"), formatWindowRange(eval.CurrentWindow, eval.ResetTZ, lang), anomaly.FormatDurationCompact(eval.Window)),
+			fmt.Sprintf("%s: %s (%s)", aStr(lang, "window_label"), formatWindowRange(eval.CurrentWindow, eval.DisplayTZ(), lang), anomaly.FormatDurationCompact(eval.Window)),
 			fmt.Sprintf("%s: %s", aStr(lang, "granularity"), granularityText(eval, lang)),
 			"",
 			aStr(lang, "section_current"),

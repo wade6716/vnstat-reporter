@@ -71,15 +71,17 @@ type PrevCycleSummary struct {
 
 // TrafficReport contains all computed metrics, trends, forecasts, and alerts.
 type TrafficReport struct {
-	ServerName        string
-	Interfaces        []string
-	Cycle             billing.BillingCycle
-	ResetTimezoneName string
-	GeneratedAt       time.Time
-	ReportMode        string // "today", "yesterday", "prev_cycle"
-	BillingMode       string
-	TrafficUnit       string
-	UnitDivisor       int64
+	ServerName         string
+	Interfaces         []string
+	Cycle              billing.BillingCycle
+	ResetTimezoneName  string
+	ReportTimezoneName string
+	ReportDay          billing.Date
+	GeneratedAt        time.Time
+	ReportMode         string // "today", "yesterday", "prev_cycle"
+	BillingMode        string
+	TrafficUnit        string
+	UnitDivisor        int64
 
 	CycleRx       float64
 	CycleTx       float64
@@ -171,6 +173,24 @@ func BuildReport(
 	reportMode string,
 	prevCycleSummary *PrevCycleSummary,
 ) (TrafficReport, error) {
+	reportDay := cycle.ReferenceDate
+	if cfg.HasSeparateReportTimezone() && reportMode != "prev_cycle" && !generatedAt.IsZero() {
+		reportDay = billing.ResolveReportDate(generatedAt.In(cfg.EffectiveReportTZ()), reportMode, nil)
+	}
+	return BuildReportForDay(cfg, cycle, reportDay, ifaceResults, generatedAt, reportMode, prevCycleSummary)
+}
+
+// BuildReportForDay computes all metrics, trends, forecasts, and alerts for a traffic report
+// with an explicit reportDay (resolved in REPORT_TIMEZONE).
+func BuildReportForDay(
+	cfg config.Config,
+	cycle billing.BillingCycle,
+	reportDay billing.Date,
+	ifaceResults []vnstat.InterfaceTraffic,
+	generatedAt time.Time,
+	reportMode string,
+	prevCycleSummary *PrevCycleSummary,
+) (TrafficReport, error) {
 	divisor := cfg.UnitDivisor()
 	mode := cfg.BillingMode
 
@@ -221,10 +241,18 @@ func BuildReport(
 		return true
 	}
 
-	reportDay := cycle.ReferenceDate
+	if reportDay == (billing.Date{}) {
+		reportDay = cycle.ReferenceDate
+	}
 	prevDay := reportDay.AddDays(-1)
+	separateReportTZ := cfg.HasSeparateReportTimezone()
 
-	for _, candidate := range []billing.Date{reportDay, prevDay} {
+	maxOffset := cfg.TrendDays - 1
+	if maxOffset < 1 {
+		maxOffset = 1
+	}
+	for offset := 0; offset <= maxOffset; offset++ {
+		candidate := reportDay.AddDays(-offset)
 		if allHaveExactFor(candidate) {
 			var sumTB vnstat.TrafficBytes
 			for _, item := range ifaceResults {
@@ -252,7 +280,7 @@ func BuildReport(
 
 	var prevDayBillable *float64
 	var dayOverDayPct *float64
-	if !prevDay.Before(cycle.StartDate) {
+	if (separateReportTZ && reportMode != "prev_cycle") || !prevDay.Before(cycle.StartDate) {
 		prevDayTB := lookupDay(prevDay)
 		prevBillBytes, err := BillableBytes(prevDayTB, mode)
 		if err != nil {
@@ -352,7 +380,7 @@ func BuildReport(
 	if cfg.TrendDays > 0 {
 		for offset := 0; offset < cfg.TrendDays; offset++ {
 			d := reportDay.AddDays(-offset)
-			if d.Before(cycle.StartDate) {
+			if (!separateReportTZ || reportMode == "prev_cycle") && d.Before(cycle.StartDate) {
 				break
 			}
 			tb := lookupDay(d)
@@ -377,6 +405,8 @@ func BuildReport(
 		Interfaces:           interfacesCopy,
 		Cycle:                cycle,
 		ResetTimezoneName:    cfg.ResetTimezoneName,
+		ReportTimezoneName:   cfg.EffectiveReportTimezoneName(),
+		ReportDay:            reportDay,
 		GeneratedAt:          generatedAt,
 		ReportMode:           reportMode,
 		BillingMode:          mode,

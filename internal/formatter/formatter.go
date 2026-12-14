@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/wade6716/vnstat-reporter/internal/analytics"
+	"github.com/wade6716/vnstat-reporter/internal/billing"
 )
 
 var billingModeLabels = map[string]map[string]string{
@@ -36,6 +37,7 @@ var i18nStrings = map[string]map[string]string{
 		"cycle":              "计费周期",
 		"cutoff":             "统计截止",
 		"timezone":           "重置时区",
+		"report_timezone":    "统计时区",
 		"billing_mode":       "计费规则",
 		"progress":           "周期进度",
 		"days_fmt":           "第 %d/%d 天（剩余 %d 天）",
@@ -58,7 +60,7 @@ var i18nStrings = map[string]map[string]string{
 		"projected":          "预计周期总计",
 		"col_date":           "日期",
 		"col_iface":          "网卡",
-		"tz_approx_note":     "注：重置时区与系统时区不同且 vnStat 小时数据未覆盖完整周期，周期累计按日记录估算；建议在 /etc/vnstat.conf 中设置 HourlyHours 800 以获得全周期小时级精度。",
+		"tz_approx_note":     "注：重置时区与系统时区不同且 vnStat 小时数据未覆盖完整周期，周期累计按日记录估算；建议在 /etc/vnstat.conf 中设置 HourlyDays 35 以获得全周期小时级精度。",
 		"generated_at":       "生成时间",
 	},
 	"en": {
@@ -71,6 +73,7 @@ var i18nStrings = map[string]map[string]string{
 		"cycle":              "Billing Cycle",
 		"cutoff":             "Cutoff Date",
 		"timezone":           "Reset Timezone",
+		"report_timezone":    "Report Timezone",
 		"billing_mode":       "Billing Mode",
 		"progress":           "Cycle Progress",
 		"days_fmt":           "Day %d/%d (%dd remaining)",
@@ -93,7 +96,7 @@ var i18nStrings = map[string]map[string]string{
 		"projected":          "Projected Total",
 		"col_date":           "Date",
 		"col_iface":          "Interface",
-		"tz_approx_note":     "Note: Reset timezone differs from server local timezone and vnStat hourly history does not span the full cycle; cycle total uses daily buckets. Set 'HourlyHours 800' in /etc/vnstat.conf for full-cycle hourly accuracy.",
+		"tz_approx_note":     "Note: Reset timezone differs from server local timezone and vnStat hourly history does not span the full cycle; cycle total uses daily buckets. Set 'HourlyDays 35' in /etc/vnstat.conf for full-cycle hourly accuracy.",
 		"generated_at":       "Generated",
 	},
 }
@@ -139,6 +142,17 @@ func isClosing(report analytics.TrafficReport) bool {
 	return report.ReportMode == "prev_cycle" || report.Cycle.IsClosingDay()
 }
 
+func reportDisplayDay(report analytics.TrafficReport) billing.Date {
+	if report.ReportDay != (billing.Date{}) {
+		return report.ReportDay
+	}
+	return report.Cycle.ReferenceDate
+}
+
+func hasSeparateReportTZ(report analytics.TrafficReport) bool {
+	return report.ReportTimezoneName != "" && report.ReportTimezoneName != report.ResetTimezoneName
+}
+
 // FormatSubject formats a concise email/report subject line.
 func FormatSubject(report analytics.TrafficReport, lang string) string {
 	unit := report.TrafficUnit
@@ -162,10 +176,11 @@ func FormatSubject(report analytics.TrafficReport, lang string) string {
 		usagePart = fmt.Sprintf("%.2f %s", report.CycleBillable, unit)
 	}
 
+	displayDay := reportDisplayDay(report)
 	if lang == "zh" {
-		return fmt.Sprintf("%s【%s】%s %s | %s", prefix, title, report.ServerName, usagePart, report.Cycle.ReferenceDate)
+		return fmt.Sprintf("%s【%s】%s %s | %s", prefix, title, report.ServerName, usagePart, displayDay)
 	}
-	return fmt.Sprintf("%s[%s] %s: %s | %s", prefix, title, report.ServerName, usagePart, report.Cycle.ReferenceDate)
+	return fmt.Sprintf("%s[%s] %s: %s | %s", prefix, title, report.ServerName, usagePart, displayDay)
 }
 
 // FormatPlainText renders a clean plain-text report suitable for terminals and plain email.
@@ -177,6 +192,7 @@ func FormatPlainText(report analytics.TrafficReport, lang string) string {
 	}
 	sep := strings.Repeat("-", 48)
 	daysText := fmt.Sprintf(str(lang, "days_fmt"), report.Cycle.ElapsedDays(), report.Cycle.TotalDays(), report.Cycle.RemainingDays())
+	displayDay := reportDisplayDay(report)
 
 	lines := []string{
 		fmt.Sprintf("%s - %s", title, report.ServerName),
@@ -184,11 +200,16 @@ func FormatPlainText(report analytics.TrafficReport, lang string) string {
 		fmt.Sprintf("%s: %s", str(lang, "server"), report.ServerName),
 		fmt.Sprintf("%s: %s", str(lang, "interfaces"), strings.Join(report.Interfaces, ", ")),
 		fmt.Sprintf("%s: %s ~ %s", str(lang, "cycle"), report.Cycle.StartDate, report.Cycle.EndDate),
-		fmt.Sprintf("%s: %s", str(lang, "cutoff"), report.Cycle.ReferenceDate),
+		fmt.Sprintf("%s: %s", str(lang, "cutoff"), displayDay),
 		fmt.Sprintf("%s: %s", str(lang, "timezone"), report.ResetTimezoneName),
+	}
+	if hasSeparateReportTZ(report) {
+		lines = append(lines, fmt.Sprintf("%s: %s", str(lang, "report_timezone"), report.ReportTimezoneName))
+	}
+	lines = append(lines,
 		fmt.Sprintf("%s: %s", str(lang, "billing_mode"), billingLabel(lang, report.BillingMode)),
 		fmt.Sprintf("%s: %s", str(lang, "progress"), daysText),
-	}
+	)
 
 	if len(report.Alerts) > 0 {
 		lines = append(lines, "", fmt.Sprintf("[!] %s", str(lang, "section_alerts")), sep)
@@ -230,7 +251,7 @@ func FormatPlainText(report analytics.TrafficReport, lang string) string {
 
 	lines = append(lines,
 		"",
-		fmt.Sprintf(str(lang, "section_day"), report.Cycle.ReferenceDate),
+		fmt.Sprintf(str(lang, "section_day"), displayDay),
 		sep,
 		fmt.Sprintf("  %s: %.2f %s", str(lang, "rx"), report.ReportDayRx, u),
 		fmt.Sprintf("  %s: %.2f %s", str(lang, "tx"), report.ReportDayTx, u),
@@ -450,8 +471,19 @@ func FormatHTMLEmail(report analytics.TrafficReport, lang string) string {
 		tzNoteHTML = fmt.Sprintf("<p style='font-size:12px;color:#64748b;margin-top:14px;'>%s</p>", esc(str(lang, "tz_approx_note")))
 	}
 
+	displayDay := reportDisplayDay(report)
 	daysText := fmt.Sprintf(str(lang, "days_fmt"), report.Cycle.ElapsedDays(), report.Cycle.TotalDays(), report.Cycle.RemainingDays())
-	daySection := fmt.Sprintf(str(lang, "section_day"), report.Cycle.ReferenceDate)
+	daySection := fmt.Sprintf(str(lang, "section_day"), displayDay)
+
+	tzRowsHTML := ""
+	if hasSeparateReportTZ(report) {
+		tzRowsHTML = fmt.Sprintf(
+			`<tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>`+
+				`<tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>`,
+			esc(str(lang, "timezone")), esc(report.ResetTimezoneName),
+			esc(str(lang, "report_timezone")), esc(report.ReportTimezoneName),
+		)
+	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="%s">
@@ -466,6 +498,7 @@ func FormatHTMLEmail(report analytics.TrafficReport, lang string) string {
       <table style="width:100%%;border-collapse:collapse;font-size:13px;color:#475569;margin-bottom:12px;">
         <tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>
         <tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>
+        %s
         <tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>
         <tr><td style="padding:3px 0;">%s</td><td style="text-align:right;font-weight:500;color:#0f172a;">%s</td></tr>
       </table>
@@ -505,7 +538,8 @@ func FormatHTMLEmail(report analytics.TrafficReport, lang string) string {
 		esc(title), esc(report.ServerName),
 		report.Cycle.StartDate, report.Cycle.EndDate, esc(report.ResetTimezoneName),
 		esc(str(lang, "interfaces")), esc(strings.Join(report.Interfaces, ", ")),
-		esc(str(lang, "cutoff")), report.Cycle.ReferenceDate,
+		esc(str(lang, "cutoff")), displayDay,
+		tzRowsHTML,
 		esc(str(lang, "billing_mode")), esc(billingLabel(lang, report.BillingMode)),
 		esc(str(lang, "progress")), esc(daysText),
 		alertsHTML,
@@ -541,12 +575,24 @@ func FormatTelegramHTML(report analytics.TrafficReport, lang string) string {
 		icon = "🚨"
 	}
 
+	displayDay := reportDisplayDay(report)
 	daysText := fmt.Sprintf(str(lang, "days_fmt"), report.Cycle.ElapsedDays(), report.Cycle.TotalDays(), report.Cycle.RemainingDays())
 	lines := []string{
 		fmt.Sprintf("%s <b>%s | %s</b>", icon, esc(title), esc(report.ServerName)),
-		fmt.Sprintf("🌐 <code>%s</code>  ·  🕒 <code>%s</code>", esc(strings.Join(report.Interfaces, ", ")), esc(report.ResetTimezoneName)),
-		fmt.Sprintf("📅 %s ~ %s (%s)", report.Cycle.StartDate, report.Cycle.EndDate, esc(daysText)),
 	}
+	if hasSeparateReportTZ(report) {
+		lines = append(lines,
+			fmt.Sprintf("🌐 <code>%s</code>", esc(strings.Join(report.Interfaces, ", "))),
+			fmt.Sprintf("🕒 %s: <code>%s</code>  ·  %s: <code>%s</code>",
+				esc(str(lang, "timezone")), esc(report.ResetTimezoneName),
+				esc(str(lang, "report_timezone")), esc(report.ReportTimezoneName)),
+		)
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("🌐 <code>%s</code>  ·  🕒 <code>%s</code>", esc(strings.Join(report.Interfaces, ", ")), esc(report.ResetTimezoneName)),
+		)
+	}
+	lines = append(lines, fmt.Sprintf("📅 %s ~ %s (%s)", report.Cycle.StartDate, report.Cycle.EndDate, esc(daysText)))
 
 	if len(report.Alerts) > 0 {
 		lines = append(lines, "", fmt.Sprintf("<b>🔔 %s</b>", esc(str(lang, "section_alerts"))))
@@ -575,7 +621,7 @@ func FormatTelegramHTML(report analytics.TrafficReport, lang string) string {
 		)
 	}
 
-	daySection := fmt.Sprintf(str(lang, "section_day"), report.Cycle.ReferenceDate)
+	daySection := fmt.Sprintf(str(lang, "section_day"), displayDay)
 	lines = append(lines,
 		"",
 		fmt.Sprintf("<b>📦 %s</b> (%s)", esc(str(lang, "section_cycle")), esc(billingLabel(lang, report.BillingMode))),
