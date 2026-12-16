@@ -129,6 +129,7 @@ cp .env.example .env && chmod 600 .env
    - `TELEGRAM_TOPIC_ID`：发送到开启话题（Forum）功能的超级群组时指定子话题 ID。
    - `TELEGRAM_API_BASE`：若服务器无法直连 `api.telegram.org`，可填写自建反代地址。
    - `TELEGRAM_PROXY`：配置 HTTP/HTTPS 代理（如 `http://127.0.0.1:7890`）。
+   - `TELEGRAM_INTERACTIVE`：默认开启（`true`）—— 每条流量/告警消息下方自动附带「🔄 刷新」按钮，且在 `--daemon` / Docker 模式下自动注册聊天框左侧的弹出菜单（`/report`、`/today`、`/yesterday`、`/prev`、`/anomaly`、`/help`）并监听刷新与指令（仅响应 `TELEGRAM_CHAT_ID` 白名单会话）。若多台 VPS 共用同一 Bot Token，建议仅在一台开启，其余设为 `false`。
 
 ---
 
@@ -188,6 +189,7 @@ cp .env.example .env && chmod 600 .env
 | `TELEGRAM_PROXY` | — | 可选，HTTP/HTTPS 代理地址 |
 | `TELEGRAM_DISABLE_NOTIFICATION` | `false` | 常规日报静音发送（触发告警时仍会响铃提醒） |
 | `TELEGRAM_TIMEOUT` | `20` | Telegram 请求超时时间（秒） |
+| `TELEGRAM_INTERACTIVE` | `true` | 消息附带「刷新」按钮，并在 `--daemon` 模式下注册左侧指令菜单与监听刷新请求 |
 | `RETRY_COUNT` | `3` | 推送失败重试次数 |
 | `RETRY_DELAY` | `5` | 重试间隔（秒） |
 | `LOG_FILE` | — | 可选，日志文件路径 |

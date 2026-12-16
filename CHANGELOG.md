@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-16
+
+### Added
+- **Interactive Telegram Refresh Button (`inline_keyboard`)**: Traffic reports and anomaly notifications sent to Telegram now attach an inline **Refresh** (`🔄 刷新`) button (plus quick **Today Live** / **Anomaly** shortcut buttons) controlled by `TELEGRAM_INTERACTIVE` (enabled by default). Clicking the button updates the message in place via `editMessageText` with live `vnStat` data and displays an updated timestamp footer (`⏱ Updated`).
+- **Telegram Left-Side Command Menu (`setMyCommands` + `setChatMenuButton`)**: In `--daemon` / Docker mode, the bot automatically registers the interactive popup menu on the left of the input box (`/report`, `/today`, `/yesterday`, `/prev`, `/anomaly`, `/help`) and polls `getUpdates` with strict `TELEGRAM_CHAT_ID` allowlist authorization, graceful `409 Conflict` backoff, and read-only anomaly diagnostics that do not mutate background cooldown/hit state.
+
 ## [2.2.0] - 2026-12-14
 
 ### Added
@@ -57,7 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Built-In Timezone Scheduler & Docker Compose**: Added `--daemon` mode (`SCHEDULE_TIME` in `RESET_TIMEZONE`), multi-arch `Dockerfile`, `docker-compose.yml` (host vnStat mount), and `docker-compose.standalone.yml` (bundled `vnstatd`).
 - **GitHub Actions CI/CD**: Automated Python test matrix, Docker build smoke test, multi-arch GHCR image publishing, and automatic GitHub Releases driven by `__version__` and `CHANGELOG.md`.
 
-[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/wade6716/vnstat-reporter/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wade6716/vnstat-reporter/compare/v2.0.0...v2.0.1

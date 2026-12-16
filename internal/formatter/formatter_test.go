@@ -290,3 +290,56 @@ func TestDualTimezoneFormattingAndHourlyDaysNote(t *testing.T) {
 		t.Errorf("single-TZ HTML output should not render Report Timezone:\n%s", htmlSingle)
 	}
 }
+
+func TestTelegramHelpAndAnomalyDiagnosticHTML(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	helpZh := FormatTelegramHelp("<b>node&1</b>", "zh")
+	helpEn := FormatTelegramHelp("<b>node&1</b>", "en")
+	for _, cmd := range []string{"/report", "/today", "/yesterday", "/prev", "/anomaly", "/help"} {
+		if !strings.Contains(helpZh, cmd) || !strings.Contains(helpEn, cmd) {
+			t.Errorf("help missing command %s", cmd)
+		}
+	}
+	if strings.Contains(helpZh, "<b>node&1</b>") || !strings.Contains(helpZh, "&lt;b&gt;node&amp;1&lt;/b&gt;") {
+		t.Errorf("helpZh failed HTML escaping: %s", helpZh)
+	}
+
+	eval := anomaly.Evaluation{
+		ServerName:        "edge-01",
+		Interfaces:        []string{"eth0"},
+		ResetTimezoneName: "UTC",
+		ResetTZ:           time.UTC,
+		ReportTZ:          shanghai,
+		EvaluatedAt:       time.Date(2026, time.December, 16, 10, 30, 0, 0, shanghai),
+		TrafficUnit:       "GiB",
+		UnitDivisor:       gib,
+		Granularity:       "5m",
+		Window:            15 * time.Minute,
+		BaselineHours:     24,
+		BaselineSamples:   24,
+		BaselineMedian:    0.5,
+		BaselineMean:      0.55,
+		BaselineP90:       0.8,
+		EffectiveLimit:    2.5,
+		CurrentWindow: anomaly.WindowSample{
+			StartUTC:  time.Date(2026, time.December, 16, 2, 15, 0, 0, time.UTC),
+			EndUTC:    time.Date(2026, time.December, 16, 2, 30, 0, 0, time.UTC),
+			Elapsed:   15 * time.Minute,
+			BillBytes: gib / 2,
+			Billable:  0.5,
+		},
+	}
+
+	diagZh := FormatAnomalyDiagnosticTelegramHTML(anomaly.AlertEvent{Action: anomaly.ActionNone, Reason: "normal", Evaluation: eval}, "zh")
+	diagEn := FormatAnomalyDiagnosticTelegramHTML(anomaly.AlertEvent{Action: anomaly.ActionNone, Reason: "normal", Evaluation: eval}, "en")
+	if !strings.Contains(diagZh, "更新时间: 2026-12-16 10:30:00 CST") || !strings.Contains(diagZh, "0.50 GiB") {
+		t.Errorf("diagZh missing expected fields:\n%s", diagZh)
+	}
+	if !strings.Contains(diagEn, "Updated: 2026-12-16 10:30:00 CST") || !strings.Contains(diagEn, "OK (no anomaly detected)") {
+		t.Errorf("diagEn missing expected fields:\n%s", diagEn)
+	}
+}

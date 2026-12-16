@@ -62,6 +62,7 @@ var i18nStrings = map[string]map[string]string{
 		"col_iface":          "网卡",
 		"tz_approx_note":     "注：重置时区与系统时区不同且 vnStat 小时数据未覆盖完整周期，周期累计按日记录估算；建议在 /etc/vnstat.conf 中设置 HourlyDays 35 以获得全周期小时级精度。",
 		"generated_at":       "生成时间",
+		"updated_at":         "更新时间",
 	},
 	"en": {
 		"report_daily":       "Daily Traffic Report",
@@ -98,6 +99,7 @@ var i18nStrings = map[string]map[string]string{
 		"col_iface":          "Interface",
 		"tz_approx_note":     "Note: Reset timezone differs from server local timezone and vnStat hourly history does not span the full cycle; cycle total uses daily buckets. Set 'HourlyDays 35' in /etc/vnstat.conf for full-cycle hourly accuracy.",
 		"generated_at":       "Generated",
+		"updated_at":         "Updated",
 	},
 }
 
@@ -674,5 +676,46 @@ func FormatTelegramHTML(report analytics.TrafficReport, lang string) string {
 		lines = append(lines, fmt.Sprintf("\n<i>%s</i>", esc(str(lang, "tz_approx_note"))))
 	}
 
+	if !report.GeneratedAt.IsZero() {
+		prefix := "\n"
+		if report.TimezonePrecision == "daily_approx" {
+			prefix = ""
+		}
+		lines = append(lines, fmt.Sprintf("%s<i>⏱ %s: %s</i>", prefix, esc(str(lang, "updated_at")), esc(report.GeneratedAt.Format("2006-01-02 15:04:05 MST"))))
+	}
+
 	return strings.Join(lines, "\n")
+}
+
+// FormatTelegramHelp renders a bilingual Telegram HTML help message listing interactive commands.
+func FormatTelegramHelp(serverName, lang string) string {
+	esc := html.EscapeString
+	if lang == "en" {
+		return strings.Join([]string{
+			fmt.Sprintf("🤖 <b>vnStat Reporter | %s</b>", esc(serverName)),
+			"",
+			"<b>Available Commands</b>",
+			"• /report — Get latest report (configured mode)",
+			"• /today — Today's real-time traffic report",
+			"• /yesterday — Yesterday's complete traffic report",
+			"• /prev — Previous billing cycle closing summary",
+			"• /anomaly — Run real-time traffic anomaly check",
+			"• /help — Show this help message",
+			"",
+			"<i>Tip: Tap the Refresh button below any report to update it in place.</i>",
+		}, "\n")
+	}
+	return strings.Join([]string{
+		fmt.Sprintf("🤖 <b>vnStat Reporter | %s</b>", esc(serverName)),
+		"",
+		"<b>可用指令菜单</b>",
+		"• /report — 获取最新流量报告（按当前默认口径）",
+		"• /today — 查看今日实时流量统计",
+		"• /yesterday — 查看昨日完整流量统计",
+		"• /prev — 查看上一计费周期最终结单",
+		"• /anomaly — 立即执行实时异常流量检测",
+		"• /help — 查看指令帮助",
+		"",
+		"<i>提示：点击消息下方的「🔄 刷新」按钮可直接原地更新最新流量数据。</i>",
+	}, "\n")
 }

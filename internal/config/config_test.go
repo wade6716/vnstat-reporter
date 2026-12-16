@@ -179,6 +179,46 @@ func TestReportTimezoneDefaultsCustomAndInvalid(t *testing.T) {
 	}
 }
 
+func TestTelegramInteractiveConfig(t *testing.T) {
+	t.Setenv("TELEGRAM_INTERACTIVE", "")
+	os.Unsetenv("TELEGRAM_INTERACTIVE")
+
+	tmpDir := t.TempDir()
+	defEnv := filepath.Join(tmpDir, "def.env")
+	if err := os.WriteFile(defEnv, []byte(""), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgDef, err := Load(defEnv, false)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if !cfgDef.Telegram.Interactive {
+		t.Errorf("default Telegram.Interactive = false, want true")
+	}
+
+	offEnv := filepath.Join(tmpDir, "off.env")
+	if err := os.WriteFile(offEnv, []byte("TELEGRAM_INTERACTIVE=false\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgOff, err := Load(offEnv, false)
+	if err != nil {
+		t.Fatalf("Load off: %v", err)
+	}
+	if cfgOff.Telegram.Interactive {
+		t.Errorf("Telegram.Interactive = true, want false")
+	}
+
+	badEnv := filepath.Join(tmpDir, "bad.env")
+	if err := os.WriteFile(badEnv, []byte("TELEGRAM_INTERACTIVE=notabool\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	_, err = Load(badEnv, false)
+	var cfgErr *ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Errorf("expected *ConfigError for invalid TELEGRAM_INTERACTIVE, got: %v", err)
+	}
+}
+
 func clearAnomalyEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{

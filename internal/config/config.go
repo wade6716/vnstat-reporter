@@ -72,6 +72,7 @@ type TelegramConfig struct {
 	Proxy               string
 	DisableNotification bool
 	Timeout             int
+	Interactive         bool
 }
 
 // IsConfigured reports whether all mandatory Telegram fields are set.
@@ -717,6 +718,10 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	tgInteractive, err := parseBool(os.Getenv("TELEGRAM_INTERACTIVE"), true)
+	if err != nil {
+		return Config{}, err
+	}
 
 	telegramCfg := TelegramConfig{
 		BotToken:            strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
@@ -726,6 +731,7 @@ func Load(envPath string, requireChannel bool) (Config, error) {
 		Proxy:               strings.TrimSpace(os.Getenv("TELEGRAM_PROXY")),
 		DisableNotification: tgDisableNotif,
 		Timeout:             tgTimeout,
+		Interactive:         tgInteractive,
 	}
 
 	channelsRaw := parseCSV(os.Getenv("NOTIFY_CHANNELS"))

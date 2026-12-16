@@ -129,6 +129,7 @@ Preview & run:
    - `TELEGRAM_TOPIC_ID`: Topic/thread ID when posting to a Telegram Forum supergroup.
    - `TELEGRAM_API_BASE`: Reverse proxy URL if direct access to `api.telegram.org` is restricted.
    - `TELEGRAM_PROXY`: Local or remote HTTP/HTTPS proxy (e.g. `http://127.0.0.1:7890`).
+   - `TELEGRAM_INTERACTIVE`: Enabled by default (`true`) — attaches a **Refresh** inline button below Telegram messages and, in `--daemon` / Docker mode, automatically registers the left-side command menu (`/report`, `/today`, `/yesterday`, `/prev`, `/anomaly`, `/help`) via `getUpdates` polling (only authorized `TELEGRAM_CHAT_ID` chats can trigger commands). Set to `false` on secondary hosts if multiple servers share one Bot Token.
 
 ---
 
@@ -188,6 +189,7 @@ All configuration is loaded from `.env` (or environment variables). Never commit
 | `TELEGRAM_PROXY` | — | Optional HTTP/HTTPS proxy URL |
 | `TELEGRAM_DISABLE_NOTIFICATION` | `false` | Send routine reports silently (alerts still notify) |
 | `TELEGRAM_TIMEOUT` | `20` | Telegram HTTP timeout in seconds |
+| `TELEGRAM_INTERACTIVE` | `true` | Attach inline Refresh button & register left-side command menu + `getUpdates` polling in `--daemon` mode |
 | `RETRY_COUNT` | `3` | Retry attempts per notification delivery |
 | `RETRY_DELAY` | `5` | Delay in seconds between retries |
 | `LOG_FILE` | — | Optional log file path |

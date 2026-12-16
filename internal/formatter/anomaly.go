@@ -724,6 +724,97 @@ func FormatAnomalyTelegramHTML(event anomaly.AlertEvent, lang string) string {
 		)
 	}
 
+	if !eval.EvaluatedAt.IsZero() {
+		lines = append(lines, fmt.Sprintf("\n<i>⏱ %s: %s</i>", esc(str(lang, "updated_at")), esc(eval.EvaluatedAt.Format("2006-01-02 15:04:05 MST"))))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// FormatAnomalyDiagnosticTelegramHTML renders an interactive Telegram HTML diagnostic summary
+// for the /anomaly command and its inline refresh button.
+func FormatAnomalyDiagnosticTelegramHTML(event anomaly.AlertEvent, lang string) string {
+	if event.Action == anomaly.ActionAlert || event.Action == anomaly.ActionRecovery {
+		return FormatAnomalyTelegramHTML(event, lang)
+	}
+
+	esc := html.EscapeString
+	eval := event.Evaluation
+	u := esc(eval.TrafficUnit)
+
+	var statusMsg string
+	icon := "✅"
+	switch event.Reason {
+	case "no_data":
+		icon = "ℹ️"
+		statusMsg = aStr(lang, "diag_no_data")
+	case "stale_data":
+		icon = "⚠️"
+		statusMsg = aStr(lang, "diag_stale")
+	case "suppressed":
+		icon = "⚠️"
+		statusMsg = aStr(lang, "diag_suppressed")
+	case "pending_hits":
+		icon = "⚠️"
+		statusMsg = aStr(lang, "diag_pending")
+	case "hysteresis_hold":
+		icon = "⚠️"
+		statusMsg = aStr(lang, "diag_hysteresis")
+	default:
+		if eval.SkippedReason == "insufficient_samples" {
+			icon = "ℹ️"
+			statusMsg = fmt.Sprintf(aStr(lang, "diag_insufficient"), eval.BaselineSamples, eval.MinSamples)
+		} else {
+			statusMsg = aStr(lang, "diag_ok")
+		}
+	}
+
+	lines := []string{
+		fmt.Sprintf("%s <b>%s | %s</b>", icon, esc(aStr(lang, "diag_title")), esc(eval.ServerName)),
+		fmt.Sprintf("🌐 <code>%s</code>  ·  ⏱ <code>%s</code>", esc(strings.Join(eval.Interfaces, ", ")), esc(anomaly.FormatDurationCompact(eval.Window))),
+		fmt.Sprintf("• %s: <b>%s</b>", esc(aStr(lang, "diag_status")), esc(statusMsg)),
+	}
+
+	if eval.SkippedReason != "no_data" && eval.SkippedReason != "stale_data" {
+		lines = append(lines,
+			fmt.Sprintf("🕒 %s", esc(formatWindowRange(eval.CurrentWindow, eval.DisplayTZ(), lang))),
+			"",
+			fmt.Sprintf("<b>📊 %s</b>", esc(aStr(lang, "section_current"))),
+			fmt.Sprintf("• %s: <b>%.2f %s</b> (%s: %s)", esc(str(lang, "billable")), eval.CurrentWindow.Billable, u, esc(aStr(lang, "ratio")), esc(formatRatio(eval.CurrentWindow.Ratio))),
+			fmt.Sprintf("• RX: %.2f %s  |  TX: %.2f %s", eval.CurrentWindow.Rx, u, eval.CurrentWindow.Tx, u),
+			fmt.Sprintf("• %s: %s", esc(aStr(lang, "avg_rate")), esc(formatAvgRate(eval.CurrentWindow, u))),
+			"",
+			fmt.Sprintf("<b>📏 %s</b> (%s)", esc(aStr(lang, "section_baseline")), esc(fmt.Sprintf(aStr(lang, "samples_fmt"), eval.BaselineHours, eval.BaselineSamples))),
+			fmt.Sprintf("• %s: <b>%.2f %s</b>  |  %s: %.2f %s  |  P90: %.2f %s",
+				esc(aStr(lang, "median")), eval.BaselineMedian, u,
+				esc(aStr(lang, "mean")), eval.BaselineMean, u,
+				eval.BaselineP90, u,
+			),
+		)
+		if eval.EffectiveLimit > 0 {
+			lines = append(lines, fmt.Sprintf("• %s: %.2f %s", esc(aStr(lang, "threshold")), eval.EffectiveLimit, u))
+		}
+		if len(eval.RecentWindows) > 0 {
+			rows := make([]string, 0, len(eval.RecentWindows))
+			for _, w := range eval.RecentWindows {
+				flag := " "
+				if w.Anomalous {
+					flag = "!"
+				}
+				rows = append(rows, fmt.Sprintf("%s%s  =%6.2f  %5s", flag, formatShortWindowRange(w, eval.DisplayTZ()), w.Billable, formatRatio(w.Ratio)))
+			}
+			lines = append(lines,
+				"",
+				fmt.Sprintf("<b>📈 %s (%s)</b>", esc(aStr(lang, "section_recent_win")), u),
+				fmt.Sprintf("<pre>%s</pre>", esc(strings.Join(rows, "\n"))),
+			)
+		}
+	}
+
+	if !eval.EvaluatedAt.IsZero() {
+		lines = append(lines, fmt.Sprintf("\n<i>⏱ %s: %s</i>", esc(str(lang, "updated_at")), esc(eval.EvaluatedAt.Format("2006-01-02 15:04:05 MST"))))
+	}
+
 	return strings.Join(lines, "\n")
 }
 

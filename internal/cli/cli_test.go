@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,9 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/wade6716/vnstat-reporter/internal/anomaly"
+	"github.com/wade6716/vnstat-reporter/internal/config"
+	"github.com/wade6716/vnstat-reporter/internal/notifier"
 	"github.com/wade6716/vnstat-reporter/internal/version"
 	"github.com/wade6716/vnstat-reporter/internal/vnstat"
 )
@@ -396,5 +400,131 @@ func TestCLIDecoupledResetAndReportTimezoneBoundary(t *testing.T) {
 		if !strings.Contains(out2, want) {
 			t.Errorf("case 2 missing %q in output:\n%s", want, out2)
 		}
+	}
+}
+
+func TestBuildTelegramBotHandlerActions(t *testing.T) {
+	origFetch := fetchRawInterfacesFunc
+	origNow := nowUTCFunc
+	t.Cleanup(func() {
+		fetchRawInterfacesFunc = origFetch
+		nowUTCFunc = origNow
+	})
+
+	now := time.Date(2026, time.December, 16, 10, 0, 0, 0, time.UTC)
+	nowUTCFunc = func() time.Time { return now }
+
+	var entries []vnstat.HourEntry
+	start := now.Add(-24 * time.Hour)
+	for ts := start; ts.Before(now); ts = ts.Add(5 * time.Minute) {
+		y, m, d := ts.Year(), int(ts.Month()), ts.Day()
+		hr, mn := ts.Hour(), ts.Minute()
+		entries = append(entries, vnstat.HourEntry{
+			Date: &vnstat.DatePayload{Year: &y, Month: &m, Day: &d},
+			Time: &vnstat.TimePayload{Hour: &hr, Minute: &mn},
+			Rx:   100 * 1024 * 1024,
+			Tx:   50 * 1024 * 1024,
+		})
+	}
+	fetchRawInterfacesFunc = func(_ string, _ []string) (map[string]vnstat.Payload, error) {
+		return map[string]vnstat.Payload{
+			"eth0": {
+				JSONVersion: "2",
+				Interfaces: []vnstat.InterfacePayload{
+					{
+						Name: "eth0",
+						Traffic: &vnstat.TrafficPayload{
+							FiveMinute: entries,
+							Day: []vnstat.DayEntry{
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(11), Day: intPtr(15)}, Rx: 20 * gib, Tx: 10 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(15)}, Rx: 5 * gib, Tx: 2 * gib},
+								{Date: &vnstat.DatePayload{Year: intPtr(2026), Month: intPtr(12), Day: intPtr(16)}, Rx: 3 * gib, Tx: 1 * gib},
+							},
+						},
+					},
+				},
+			},
+		}, nil
+	}
+
+	tmpDir := t.TempDir()
+	stateFile := filepath.Join(tmpDir, "state.json")
+	envFile := filepath.Join(tmpDir, ".env")
+	content := strings.Join([]string{
+		"SERVER_NAME=tg-box",
+		"TRAFFIC_INTERFACE=eth0",
+		"RESET_DAY=1",
+		"RESET_TIMEZONE=UTC",
+		"VNSTAT_TIMEZONE=UTC",
+		"REPORT_MODE=yesterday",
+		"MONTHLY_LIMIT=200",
+		"REPORT_LANG=zh",
+		"ANOMALY_STATE_FILE=" + stateFile,
+	}, "\n") + "\n"
+	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	for _, k := range []string{
+		"SERVER_NAME", "TRAFFIC_INTERFACE", "RESET_DAY", "RESET_TIMEZONE", "REPORT_TIMEZONE",
+		"VNSTAT_TIMEZONE", "REPORT_MODE", "MONTHLY_LIMIT", "REPORT_LANG", "ANOMALY_STATE_FILE",
+	} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+
+	cfg, err := config.Load(envFile, false)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	store := anomaly.NewStateStore(stateFile)
+	handler := buildTelegramBotHandler(cfg, "zh", nil, false, store)
+	ctx := context.Background()
+
+	// /report uses configured REPORT_MODE=yesterday -> 2026-12-15
+	resReport, err := handler(ctx, notifier.BotActionReport)
+	if err != nil {
+		t.Fatalf("BotActionReport: %v", err)
+	}
+	if !strings.Contains(resReport.HTML, "2026-12-15") || resReport.ReplyMarkup == nil {
+		t.Errorf("BotActionReport unexpected output:\n%s", resReport.HTML)
+	}
+
+	// /today switches to today -> 2026-12-16
+	resToday, err := handler(ctx, notifier.BotActionToday)
+	if err != nil {
+		t.Fatalf("BotActionToday: %v", err)
+	}
+	if !strings.Contains(resToday.HTML, "2026-12-16") || !strings.Contains(resToday.HTML, "更新时间:") {
+		t.Errorf("BotActionToday unexpected output:\n%s", resToday.HTML)
+	}
+
+	// /prev shows previous cycle -> 2026-11-01 ~ 2026-11-30
+	resPrev, err := handler(ctx, notifier.BotActionPrevCycle)
+	if err != nil {
+		t.Fatalf("BotActionPrevCycle: %v", err)
+	}
+	if !strings.Contains(resPrev.HTML, "2026-11-01 ~ 2026-11-30") {
+		t.Errorf("BotActionPrevCycle unexpected output:\n%s", resPrev.HTML)
+	}
+
+	// /anomaly runs read-only diagnostic without creating/mutating state file
+	resAnomaly, err := handler(ctx, notifier.BotActionAnomaly)
+	if err != nil {
+		t.Fatalf("BotActionAnomaly: %v", err)
+	}
+	if !strings.Contains(resAnomaly.HTML, "异常流量检测诊断") || resAnomaly.ReplyMarkup == nil {
+		t.Errorf("BotActionAnomaly unexpected output:\n%s", resAnomaly.HTML)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Errorf("BotActionAnomaly must not mutate anomaly state file")
+	}
+
+	// /help renders interactive menu guide
+	resHelp, err := handler(ctx, notifier.BotActionHelp)
+	if err != nil {
+		t.Fatalf("BotActionHelp: %v", err)
+	}
+	if !strings.Contains(resHelp.HTML, "/report") || !strings.Contains(resHelp.HTML, "/anomaly") {
+		t.Errorf("BotActionHelp unexpected output:\n%s", resHelp.HTML)
 	}
 }

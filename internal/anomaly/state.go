@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wade6716/vnstat-reporter/internal/analytics"
@@ -256,6 +257,7 @@ func ResolveStatePath(configured string, serverName string) string {
 
 // StateStore loads and atomically persists anomaly State, with graceful in-memory fallback.
 type StateStore struct {
+	mu     sync.Mutex
 	path   string
 	memory State
 	loaded bool
@@ -273,6 +275,9 @@ func (s *StateStore) Path() string {
 
 // Load returns the persisted anomaly State (or zero State if no file exists yet).
 func (s *StateStore) Load() (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.path == "" {
 		return s.memory, nil
 	}
@@ -297,6 +302,9 @@ func (s *StateStore) Load() (State, error) {
 
 // Save updates in-memory state and atomically persists it to disk if configured.
 func (s *StateStore) Save(st State) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	s.memory = st
 	s.loaded = true
 	if s.path == "" {

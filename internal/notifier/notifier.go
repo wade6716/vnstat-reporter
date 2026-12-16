@@ -362,12 +362,13 @@ func SplitTelegramMessage(text string, maxLen int) []string {
 }
 
 type telegramPayload struct {
-	ChatID                string `json:"chat_id"`
-	Text                  string `json:"text"`
-	ParseMode             string `json:"parse_mode"`
-	DisableWebPagePreview bool   `json:"disable_web_page_preview"`
-	DisableNotification   bool   `json:"disable_notification"`
-	MessageThreadID       *int   `json:"message_thread_id,omitempty"`
+	ChatID                string                        `json:"chat_id"`
+	Text                  string                        `json:"text"`
+	ParseMode             string                        `json:"parse_mode"`
+	DisableWebPagePreview bool                          `json:"disable_web_page_preview"`
+	DisableNotification   bool                          `json:"disable_notification"`
+	MessageThreadID       *int                          `json:"message_thread_id,omitempty"`
+	ReplyMarkup           *TelegramInlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
 
 type telegramAPIResponse struct {
@@ -401,6 +402,18 @@ func postTelegramMessage(
 	text string,
 	disableNotification bool,
 ) error {
+	return postTelegramMessageWithMarkup(client, tgCfg, chatID, tgCfg.TopicID, text, disableNotification, nil)
+}
+
+func postTelegramMessageWithMarkup(
+	client *http.Client,
+	tgCfg config.TelegramConfig,
+	chatID string,
+	topicID *int,
+	text string,
+	disableNotification bool,
+	replyMarkup *TelegramInlineKeyboardMarkup,
+) error {
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", tgCfg.APIBase, tgCfg.BotToken)
 	payload := telegramPayload{
 		ChatID:                chatID,
@@ -408,7 +421,8 @@ func postTelegramMessage(
 		ParseMode:             "HTML",
 		DisableWebPagePreview: true,
 		DisableNotification:   disableNotification,
-		MessageThreadID:       tgCfg.TopicID,
+		MessageThreadID:       topicID,
+		ReplyMarkup:           replyMarkup,
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -472,6 +486,11 @@ func SendTelegramReport(
 	messageHTML := formatter.FormatTelegramHTML(report, lang)
 	chunks := SplitTelegramMessage(messageHTML, TelegramMaxLen)
 
+	var markup *TelegramInlineKeyboardMarkup
+	if tgCfg.Interactive {
+		markup = ReportInlineKeyboard(report.ReportMode, lang)
+	}
+
 	// Never mute critical/warning alerts even if silent mode is enabled for routine reports
 	silent := tgCfg.DisableNotification && report.StatusLevel == "ok"
 
@@ -479,9 +498,15 @@ func SendTelegramReport(
 		for idx, chunk := range chunks {
 			cid := chatID
 			txt := chunk
+			var chunkMarkup *TelegramInlineKeyboardMarkup
+			if idx == len(chunks)-1 {
+				chunkMarkup = markup
+			}
 			action := fmt.Sprintf("Telegram delivery (chat=%s, part=%d/%d)", cid, idx+1, len(chunks))
 			err := withRetry(
-				func() error { return postTelegramMessage(client, tgCfg, cid, txt, silent) },
+				func() error {
+					return postTelegramMessageWithMarkup(client, tgCfg, cid, tgCfg.TopicID, txt, silent, chunkMarkup)
+				},
 				retries,
 				retryDelay,
 				action,
@@ -576,6 +601,11 @@ func SendTelegramAnomaly(
 	messageHTML := formatter.FormatAnomalyTelegramHTML(event, lang)
 	chunks := SplitTelegramMessage(messageHTML, TelegramMaxLen)
 
+	var markup *TelegramInlineKeyboardMarkup
+	if tgCfg.Interactive {
+		markup = AnomalyInlineKeyboard(lang)
+	}
+
 	// Anomaly alerts always notify audibly; recovery respects TELEGRAM_DISABLE_NOTIFICATION.
 	silent := tgCfg.DisableNotification && event.Action == anomaly.ActionRecovery
 
@@ -583,9 +613,15 @@ func SendTelegramAnomaly(
 		for idx, chunk := range chunks {
 			cid := chatID
 			txt := chunk
+			var chunkMarkup *TelegramInlineKeyboardMarkup
+			if idx == len(chunks)-1 {
+				chunkMarkup = markup
+			}
 			action := fmt.Sprintf("Telegram anomaly delivery (chat=%s, part=%d/%d)", cid, idx+1, len(chunks))
 			err := withRetry(
-				func() error { return postTelegramMessage(client, tgCfg, cid, txt, silent) },
+				func() error {
+					return postTelegramMessageWithMarkup(client, tgCfg, cid, tgCfg.TopicID, txt, silent, chunkMarkup)
+				},
 				retries,
 				retryDelay,
 				action,

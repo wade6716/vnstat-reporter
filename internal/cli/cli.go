@@ -82,16 +82,11 @@ func configureLogging(verbose bool, logFile string, stderr io.Writer) (func(), e
 	return cleanup, nil
 }
 
-func executeOnce(
+func buildTrafficReport(
 	cfg config.Config,
-	activeChannels []string,
-	lang string,
-	dryRun bool,
-	outputFormat string,
 	overrideDate *billing.Date,
 	prevCycleFlag bool,
-	stdout io.Writer,
-) int {
+) (analytics.TrafficReport, error) {
 	nowUTC := nowUTCFunc().UTC()
 	resetTZ := cfg.ResetTZ
 	if resetTZ == nil {
@@ -115,8 +110,7 @@ func executeOnce(
 
 	currentCycle, err := billing.GetBillingCycle(cycleRefDate, cfg.ResetDay)
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to resolve billing cycle: %v", err))
-		return 1
+		return analytics.TrafficReport{}, fmt.Errorf("failed to resolve billing cycle: %w", err)
 	}
 
 	var targetCycle billing.BillingCycle
@@ -164,8 +158,7 @@ func executeOnce(
 
 	rawByIface, err := fetchRawInterfacesFunc(cfg.VnstatBin, cfg.Interfaces)
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to read traffic from vnStat: %v", err))
-		return 1
+		return analytics.TrafficReport{}, fmt.Errorf("failed to read traffic from vnStat: %w", err)
 	}
 
 	ifaceResults, err := vnstat.AggregateRawInterfacesWithOptions(
@@ -184,8 +177,7 @@ func executeOnce(
 		},
 	)
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to aggregate traffic from vnStat: %v", err))
-		return 1
+		return analytics.TrafficReport{}, fmt.Errorf("failed to aggregate traffic from vnStat: %w", err)
 	}
 
 	var prevCycleSummary *analytics.PrevCycleSummary
@@ -205,13 +197,11 @@ func executeOnce(
 			},
 		)
 		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to aggregate previous cycle traffic: %v", err))
-			return 1
+			return analytics.TrafficReport{}, fmt.Errorf("failed to aggregate previous cycle traffic: %w", err)
 		}
 		prevCycleSummary, err = analytics.BuildPrevCycleSummary(prevCycle, prevIfaceResults, cfg)
 		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to build previous cycle summary: %v", err))
-			return 1
+			return analytics.TrafficReport{}, fmt.Errorf("failed to build previous cycle summary: %w", err)
 		}
 	}
 
@@ -225,7 +215,24 @@ func executeOnce(
 		prevCycleSummary,
 	)
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to build traffic report: %v", err))
+		return analytics.TrafficReport{}, fmt.Errorf("failed to build traffic report: %w", err)
+	}
+	return report, nil
+}
+
+func executeOnce(
+	cfg config.Config,
+	activeChannels []string,
+	lang string,
+	dryRun bool,
+	outputFormat string,
+	overrideDate *billing.Date,
+	prevCycleFlag bool,
+	stdout io.Writer,
+) int {
+	report, err := buildTrafficReport(cfg, overrideDate, prevCycleFlag)
+	if err != nil {
+		slog.Error(err.Error())
 		return 1
 	}
 
@@ -296,6 +303,121 @@ func buildCycleContext(
 	return ctx
 }
 
+func evaluateAnomalyEvent(
+	cfg config.Config,
+	store *anomaly.StateStore,
+	persistState bool,
+) (anomaly.State, anomaly.AlertEvent, error) {
+	nowUTC := nowUTCFunc()
+
+	rawByIface, err := fetchRawInterfacesFunc(cfg.VnstatBin, cfg.Interfaces)
+	if err != nil {
+		return anomaly.State{}, anomaly.AlertEvent{}, fmt.Errorf("failed to read traffic from vnStat: %w", err)
+	}
+
+	series, err := vnstat.ExtractRawSeries(rawByIface, cfg.Interfaces, cfg.VnstatTZ)
+	if err != nil {
+		return anomaly.State{}, anomaly.AlertEvent{}, fmt.Errorf("failed to parse vnStat time-series: %w", err)
+	}
+
+	cycleCtx := buildCycleContext(cfg, rawByIface, nowUTC)
+
+	eval, err := anomaly.Evaluate(cfg, series, cycleCtx, nowUTC)
+	if err != nil {
+		return anomaly.State{}, anomaly.AlertEvent{}, fmt.Errorf("anomaly evaluation failed: %w", err)
+	}
+
+	if eval.FallbackToHourly {
+		slog.Warn("vnStat returned no 5-minute buckets; fell back to hourly granularity (1h window).")
+	}
+
+	var prevState anomaly.State
+	if store != nil {
+		var loadErr error
+		prevState, loadErr = store.Load()
+		if loadErr != nil {
+			slog.Warn(fmt.Sprintf("Failed to load anomaly state (%v); resetting state.", loadErr))
+			prevState = anomaly.State{}
+		}
+	}
+
+	nextState, event := anomaly.EvaluateTransition(prevState, eval, cfg.Anomaly, nowUTC)
+	if persistState && store != nil {
+		if err := store.Save(nextState); err != nil {
+			slog.Warn(fmt.Sprintf("Failed to persist anomaly state to %q: %v (continuing with in-memory state).", store.Path(), err))
+		}
+	}
+	return nextState, event, nil
+}
+
+func buildTelegramBotHandler(
+	cfg config.Config,
+	lang string,
+	overrideDate *billing.Date,
+	prevCycle bool,
+	store *anomaly.StateStore,
+) notifier.TelegramActionHandler {
+	return func(_ context.Context, action string) (notifier.TelegramActionResult, error) {
+		switch action {
+		case notifier.BotActionHelp:
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatTelegramHelp(cfg.ServerName, lang),
+				ReplyMarkup: notifier.ReportInlineKeyboard(cfg.ReportMode, lang),
+			}, nil
+		case notifier.BotActionAnomaly:
+			// Read-only diagnostic check so interactive TG queries do not mutate daemon cooldown/hit counters.
+			_, event, err := evaluateAnomalyEvent(cfg, store, false)
+			if err != nil {
+				return notifier.TelegramActionResult{}, err
+			}
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatAnomalyDiagnosticTelegramHTML(event, lang),
+				ReplyMarkup: notifier.AnomalyInlineKeyboard(lang),
+			}, nil
+		case notifier.BotActionToday:
+			c := cfg
+			c.ReportMode = "today"
+			report, err := buildTrafficReport(c, nil, false)
+			if err != nil {
+				return notifier.TelegramActionResult{}, err
+			}
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatTelegramHTML(report, lang),
+				ReplyMarkup: notifier.ReportInlineKeyboard(report.ReportMode, lang),
+			}, nil
+		case notifier.BotActionYesterday:
+			c := cfg
+			c.ReportMode = "yesterday"
+			report, err := buildTrafficReport(c, nil, false)
+			if err != nil {
+				return notifier.TelegramActionResult{}, err
+			}
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatTelegramHTML(report, lang),
+				ReplyMarkup: notifier.ReportInlineKeyboard(report.ReportMode, lang),
+			}, nil
+		case notifier.BotActionPrevCycle:
+			report, err := buildTrafficReport(cfg, nil, true)
+			if err != nil {
+				return notifier.TelegramActionResult{}, err
+			}
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatTelegramHTML(report, lang),
+				ReplyMarkup: notifier.ReportInlineKeyboard(report.ReportMode, lang),
+			}, nil
+		default:
+			report, err := buildTrafficReport(cfg, overrideDate, prevCycle)
+			if err != nil {
+				return notifier.TelegramActionResult{}, err
+			}
+			return notifier.TelegramActionResult{
+				HTML:        formatter.FormatTelegramHTML(report, lang),
+				ReplyMarkup: notifier.ReportInlineKeyboard(report.ReportMode, lang),
+			}, nil
+		}
+	}
+}
+
 func executeAnomalyCheck(
 	cfg config.Config,
 	anomalyChannels []string,
@@ -305,39 +427,12 @@ func executeAnomalyCheck(
 	store *anomaly.StateStore,
 	stdout io.Writer,
 ) int {
-	nowUTC := nowUTCFunc()
-
-	rawByIface, err := fetchRawInterfacesFunc(cfg.VnstatBin, cfg.Interfaces)
+	_, event, err := evaluateAnomalyEvent(cfg, store, !dryRun)
 	if err != nil {
-		slog.Error(fmt.Sprintf("Anomaly check failed to read traffic from vnStat: %v", err))
+		slog.Error(fmt.Sprintf("Anomaly check failed: %v", err))
 		return 1
 	}
-
-	series, err := vnstat.ExtractRawSeries(rawByIface, cfg.Interfaces, cfg.VnstatTZ)
-	if err != nil {
-		slog.Error(fmt.Sprintf("Anomaly check failed to parse vnStat time-series: %v", err))
-		return 1
-	}
-
-	cycleCtx := buildCycleContext(cfg, rawByIface, nowUTC)
-
-	eval, err := anomaly.Evaluate(cfg, series, cycleCtx, nowUTC)
-	if err != nil {
-		slog.Error(fmt.Sprintf("Anomaly evaluation failed: %v", err))
-		return 1
-	}
-
-	if eval.FallbackToHourly {
-		slog.Warn("vnStat returned no 5-minute buckets; fell back to hourly granularity (1h window).")
-	}
-
-	prevState, err := store.Load()
-	if err != nil {
-		slog.Warn(fmt.Sprintf("Failed to load anomaly state (%v); resetting state.", err))
-		prevState = anomaly.State{}
-	}
-
-	nextState, event := anomaly.EvaluateTransition(prevState, eval, cfg.Anomaly, nowUTC)
+	eval := event.Evaluation
 
 	if dryRun {
 		if event.Action == anomaly.ActionAlert || event.Action == anomaly.ActionRecovery {
@@ -387,9 +482,6 @@ func executeAnomalyCheck(
 		}
 	}
 
-	if err := store.Save(nextState); err != nil {
-		slog.Warn(fmt.Sprintf("Failed to persist anomaly state to %q: %v (continuing with in-memory state).", store.Path(), err))
-	}
 	return 0
 }
 
@@ -577,6 +669,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			)
 			opts.AnomalyCheck = func() int {
 				return executeAnomalyCheck(cfg, anomalyChannels, lang, dryRun, formatFlag, anomalyStore, stdout)
+			}
+		}
+		if !dryRun && cfg.Telegram.IsConfigured() && cfg.Telegram.Interactive &&
+			(slices.Contains(activeChannels, "telegram") || slices.Contains(anomalyChannels, "telegram")) {
+			botHandler := buildTelegramBotHandler(cfg, lang, overrideDate, prevCycle, anomalyStore)
+			opts.BackgroundPoll = func(pollCtx context.Context) {
+				notifier.RunTelegramBot(pollCtx, cfg.Telegram, lang, botHandler)
 			}
 		}
 		return scheduler.RunDaemonWithOptions(ctx, opts)

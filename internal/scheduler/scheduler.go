@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wade6716/vnstat-reporter/internal/billing"
@@ -75,6 +76,7 @@ type DaemonOptions struct {
 	AnomalyCheck    func() int
 	AnomalyInterval time.Duration
 	AnomalySummary  string
+	BackgroundPoll  func(context.Context)
 }
 
 // RunDaemon executes runOnce daily at scheduleTimes in loc until ctx is cancelled.
@@ -98,6 +100,21 @@ func RunDaemon(
 // RunDaemonWithOptions runs daily scheduled reports and optional high-frequency anomaly checks
 // in a single coordinated event loop until ctx is cancelled.
 func RunDaemonWithOptions(ctx context.Context, opts DaemonOptions) int {
+	var wg sync.WaitGroup
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer func() {
+		bgCancel()
+		wg.Wait()
+	}()
+
+	if opts.BackgroundPoll != nil && ctx.Err() == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			opts.BackgroundPoll(bgCtx)
+		}()
+	}
+
 	parts := make([]string, len(opts.ScheduleTimes))
 	for i, st := range opts.ScheduleTimes {
 		parts[i] = st.String()

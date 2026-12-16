@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -299,5 +300,173 @@ func TestDispatchAnomalyEmailAndTelegram(t *testing.T) {
 	}
 	if len(tgPayloads) != 2 || tgPayloads[0]["disable_notification"] != true {
 		t.Errorf("expected recovery to respect DisableNotification=true, got %+v", tgPayloads)
+	}
+}
+
+func TestTelegramInteractiveButtonsMenuCallbacksAndPolling(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	var payloads []map[string]any
+
+	// Step 1: Verify SendTelegramReport attaches inline Refresh button when Interactive=true
+	srvSend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		methods = append(methods, r.URL.Path)
+		payloads = append(payloads, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":10}}`))
+	}))
+	defer srvSend.Close()
+
+	cfg, report := sampleReport(t, 10)
+	cfg.Telegram.APIBase = srvSend.URL
+	cfg.Telegram.Interactive = true
+	cfg.Telegram.ChatIDs = []string{"1001"}
+	if err := SendTelegramReport(cfg.Telegram, report, "zh", 1, 0); err != nil {
+		t.Fatalf("SendTelegramReport interactive: %v", err)
+	}
+	if len(payloads) != 1 || payloads[0]["reply_markup"] == nil {
+		t.Fatalf("expected reply_markup attached on interactive Telegram report, got %+v", payloads)
+	}
+	markupBytes, _ := json.Marshal(payloads[0]["reply_markup"])
+	if !strings.Contains(string(markupBytes), "🔄 刷新") || !strings.Contains(string(markupBytes), CallbackRefreshToday) {
+		t.Errorf("unexpected inline keyboard markup: %s", string(markupBytes))
+	}
+
+	// Step 2: Verify command parsing and chat authorization
+	if cmd, ok := ParseTelegramCommand("  /Report@MyVnstatBot extra "); !ok || cmd != "report" {
+		t.Errorf("ParseTelegramCommand = (%q, %v), want (report, true)", cmd, ok)
+	}
+	if _, ok := ParseTelegramCommand("hello world"); ok {
+		t.Errorf("expected non-slash message not to parse as command")
+	}
+	if !IsAuthorizedTelegramChat(1001, "", []string{"1001", "@ops_group"}) {
+		t.Errorf("expected numeric chat ID 1001 to be authorized")
+	}
+	if !IsAuthorizedTelegramChat(-100999, "Ops_Group", []string{"1001", "@ops_group"}) {
+		t.Errorf("expected @ops_group username to be authorized case-insensitively")
+	}
+	if IsAuthorizedTelegramChat(9999, "stranger", []string{"1001", "@ops_group"}) {
+		t.Errorf("unexpected authorization for stranger chat")
+	}
+
+	// Step 3: End-to-end RunTelegramBot: menu registration + /today command + callback refresh + not-modified + unauthorized
+	mu.Lock()
+	methods = nil
+	payloads = nil
+	mu.Unlock()
+
+	pollCount := 0
+	editCalls := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var srvBot *httptest.Server
+	srvBot = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		mu.Lock()
+		methods = append(methods, r.URL.Path)
+		payloads = append(payloads, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/setMyCommands"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "/setChatMenuButton"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			mu.Lock()
+			pollCount++
+			curPoll := pollCount
+			mu.Unlock()
+			switch curPoll {
+			case 1:
+				_, _ = w.Write([]byte(`{"ok":true,"result":[
+					{"update_id":1,"message":{"message_id":20,"chat":{"id":9999,"type":"private"},"text":"/today"}},
+					{"update_id":2,"message":{"message_id":21,"chat":{"id":1001,"type":"private"},"text":"/today@MyBot"}},
+					{"update_id":3,"callback_query":{"id":"cq-1","message":{"message_id":10,"chat":{"id":1001,"type":"private"}},"data":"tg:refresh:today"}},
+					{"update_id":4,"callback_query":{"id":"cq-2","message":{"message_id":11,"chat":{"id":1001,"type":"private"}},"data":"tg:refresh:yesterday"}}
+				]}`))
+			default:
+				cancel()
+				_, _ = w.Write([]byte(`{"ok":true,"result":[]}`))
+			}
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			mu.Lock()
+			editCalls++
+			ec := editCalls
+			mu.Unlock()
+			if ec == 2 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":10}}`))
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"), strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvBot.Close()
+
+	cfg.Telegram.APIBase = srvBot.URL
+	var handledActions []string
+	var actionMu sync.Mutex
+	handler := func(_ context.Context, action string) (TelegramActionResult, error) {
+		actionMu.Lock()
+		handledActions = append(handledActions, action)
+		actionMu.Unlock()
+		return TelegramActionResult{
+			HTML:        "<b>Refreshed: " + action + "</b>",
+			ReplyMarkup: ReportInlineKeyboard(action, "zh"),
+		}, nil
+	}
+
+	RunTelegramBot(ctx, cfg.Telegram, "zh", handler)
+
+	actionMu.Lock()
+	gotActions := append([]string(nil), handledActions...)
+	actionMu.Unlock()
+	// Unauthorized chat 9999 must be ignored; authorized updates 2, 3, 4 must run today, today, yesterday
+	if len(gotActions) != 3 || gotActions[0] != "today" || gotActions[1] != "today" || gotActions[2] != "yesterday" {
+		t.Fatalf("handled actions = %v, want [today today yesterday]", gotActions)
+	}
+
+	mu.Lock()
+	var sawMenu, sawMenuBtn, sawEdit, sawReplySend, sawNotModToast bool
+	for i, m := range methods {
+		p := payloads[i]
+		switch {
+		case strings.HasSuffix(m, "/setMyCommands"):
+			sawMenu = true
+		case strings.HasSuffix(m, "/setChatMenuButton"):
+			sawMenuBtn = true
+		case strings.HasSuffix(m, "/editMessageText"):
+			sawEdit = true
+		case strings.HasSuffix(m, "/sendMessage"):
+			if p["chat_id"] == "9999" {
+				t.Errorf("unauthorized chat 9999 received a reply!")
+			}
+			if p["chat_id"] == "1001" && p["reply_markup"] != nil {
+				sawReplySend = true
+			}
+		case strings.HasSuffix(m, "/answerCallbackQuery"):
+			if p["callback_query_id"] == "cq-2" && p["text"] == "已是最新数据" {
+				sawNotModToast = true
+			}
+		}
+	}
+	mu.Unlock()
+
+	if !sawMenu || !sawMenuBtn || !sawEdit || !sawReplySend || !sawNotModToast {
+		t.Errorf("missing expected bot API interactions: menu=%v btn=%v edit=%v reply=%v notModToast=%v",
+			sawMenu, sawMenuBtn, sawEdit, sawReplySend, sawNotModToast)
 	}
 }
